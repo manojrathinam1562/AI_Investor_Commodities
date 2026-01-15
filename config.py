@@ -74,8 +74,8 @@ LOOKBACK_PERIOD = 30  # Days to analyze for price trends
 # Investment settings
 DEFAULT_MONTHLY_BUDGET = 250000  # Default monthly budget in INR (₹2.5 Lakhs)
 TRADING_DAYS_PER_MONTH = 22  # Average trading days in a month
-MIN_DAILY_INVESTMENT_RATIO = 0.5  # Minimum investment as ratio of average
-MAX_DAILY_INVESTMENT_RATIO = 2.0  # Maximum investment as ratio of average
+MIN_DAILY_INVESTMENT_RATIO = 0.3  # Minimum investment as ratio of average (more aggressive)
+MAX_DAILY_INVESTMENT_RATIO = 2.5  # Maximum investment as ratio of average (more aggressive)
 
 # Currency settings
 CURRENCY_SYMBOL = '₹'  # Indian Rupee

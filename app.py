@@ -56,14 +56,24 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-@st.cache_data(ttl=3600)  # Cache for 1 hour
-def load_commodity_data(commodity, days):
-    """Load commodity data with caching"""
+@st.cache_data(ttl=300)  # Cache for 5 minutes only (fresh data for investment decisions)
+def load_full_commodity_data(commodity):
+    """Load full year of commodity data - cached for 5 minutes to ensure fresh prices"""
     fetcher = CommodityDataFetcher()
     if commodity == 'gold':
-        return fetcher.get_gold_data(days)
+        return fetcher.get_gold_data(365)
     else:
-        return fetcher.get_silver_data(days)
+        return fetcher.get_silver_data(365)
+
+
+def load_commodity_data(commodity, days):
+    """Load commodity data and return requested period"""
+    df_full = load_full_commodity_data(commodity)
+    
+    # Return only the requested period for analysis
+    if not df_full.empty and len(df_full) > days:
+        return df_full.tail(days)
+    return df_full
 
 
 def format_inr(amount):
@@ -658,12 +668,12 @@ def main():
         # TAB 4: Strategy Comparison
         st.subheader("🔬 Strategy Comparison: Smart vs Traditional DCA")
         
-        st.info("📊 Simulating different investment strategies over the past month to compare performance...")
+        st.info(f"📊 Simulating different investment strategies over the past {analysis_days} days to compare performance...")
         
-        # Run simulations
+        # Run simulations using the same analysis period
         with st.spinner("Running simulations..."):
-            smart_results = allocator.simulate_investment_strategy(df, strategy='smart')
-            fixed_results = allocator.simulate_investment_strategy(df, strategy='fixed')
+            smart_results = allocator.simulate_investment_strategy(df, strategy='smart', lookback_days=analysis_days)
+            fixed_results = allocator.simulate_investment_strategy(df, strategy='fixed', lookback_days=analysis_days)
         
         # Display comparison
         col1, col2 = st.columns(2)
@@ -734,18 +744,21 @@ def main():
         
         fig = go.Figure()
         
+        # Use date column instead of index for x-axis
         fig.add_trace(go.Scatter(
-            x=smart_results['plan'].index,
+            x=list(range(1, len(smart_results['plan']) + 1)),
             y=smart_results['plan']['daily_investment'],
             name='Smart Allocation',
-            line=dict(color='blue', width=2)
+            line=dict(color='blue', width=2),
+            mode='lines+markers'
         ))
         
         fig.add_trace(go.Scatter(
-            x=fixed_results['plan'].index,
+            x=list(range(1, len(fixed_results['plan']) + 1)),
             y=fixed_results['plan']['daily_investment'],
             name='Fixed DCA',
-            line=dict(color='gray', width=2, dash='dash')
+            line=dict(color='gray', width=2, dash='dash'),
+            mode='lines+markers'
         ))
         
         fig.update_layout(
@@ -753,7 +766,8 @@ def main():
             xaxis_title="Trading Day",
             yaxis_title="Daily Investment (₹)",
             showlegend=True,
-            hovermode='x unified'
+            hovermode='x unified',
+            yaxis=dict(tickformat=',.0f')
         )
         
         st.plotly_chart(fig, use_container_width=True)
@@ -772,7 +786,7 @@ def main():
     <div style='text-align: center; color: gray; padding: 1rem;'>
         <p>💡 <b>Disclaimer:</b> This tool is for educational purposes. Commodity investments carry risks. 
         Always do your own research and consult with financial advisors.</p>
-        <p>Data provided by Yahoo Finance API | Prices update hourly</p>
+        <p>Data provided by Yahoo Finance API | Prices update every 5 minutes</p>
     </div>
     """, unsafe_allow_html=True)
 
