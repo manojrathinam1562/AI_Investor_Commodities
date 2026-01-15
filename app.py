@@ -116,18 +116,16 @@ def main():
     st.markdown("### Smart Daily Investment Allocation for Gold & Silver - Prices in INR")
     st.markdown("---")
     
-    # Sidebar - Settings
+    # Sidebar
     with st.sidebar:
-        st.header("⚙️ Settings")
-        
         # Navigation Menu
-        st.markdown("### 📑 Navigation")
         selected_tab = st.radio(
-            "Go to:",
+            "",
             [0, 1, 2, 3],
             format_func=lambda x: ["📊 Current Analysis", "📅 Monthly Plan", "📈 Portfolio Tracker", "🔬 Strategy Comparison"][x],
             key='tab_nav',
-            index=st.session_state.active_tab
+            index=st.session_state.active_tab,
+            label_visibility="collapsed"
         )
         st.session_state.active_tab = selected_tab
         
@@ -164,7 +162,7 @@ def main():
             "Analysis Period (days)",
             min_value=30,
             max_value=365,
-            value=180,
+            value=60,
             help="Historical data period for AI analysis"
         )
         
@@ -633,21 +631,32 @@ def main():
             st.markdown("---")
             st.subheader("➕ Record New Investment")
             
-            with st.form("new_investment"):
+            with st.form("new_investment", clear_on_submit=True):
                 col1, col2, col3 = st.columns(3)
                 
                 with col1:
-                    inv_commodity = st.selectbox("Commodity", ["gold", "silver"])
+                    inv_commodity = st.selectbox("Commodity", ["gold", "silver"], key="inv_commodity")
                 
                 with col2:
-                    inv_amount = st.number_input("Amount Invested (₹)", min_value=1.0, value=allocation_summary['daily_amount'])
+                    inv_amount = st.number_input(
+                        "Amount Invested (₹)", 
+                        min_value=1.0, 
+                        value=1000.0,
+                        step=100.0,
+                        key="inv_amount"
+                    )
                 
                 with col3:
                     inv_price = st.number_input(
                         "Price per Unit (₹)",
                         min_value=0.01,
-                        value=float(signal['current_price']) if commodity == inv_commodity else (gold_price if inv_commodity == 'gold' else silver_price)
+                        value=1000.0,
+                        step=0.01,
+                        help="Enter the actual price you paid",
+                        key="inv_price"
                     )
+                
+                st.info(f"💡 Current market prices: Gold ₹{gold_price:.2f}/g | Silver ₹{silver_price:.2f}/g")
                 
                 submitted = st.form_submit_button("💾 Record Investment", use_container_width=True)
                 

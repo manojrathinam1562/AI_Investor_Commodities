@@ -72,7 +72,7 @@ DEFAULT_HISTORY_DAYS = 365  # Days of historical data to fetch
 LOOKBACK_PERIOD = 30  # Days to analyze for price trends
 
 # Investment settings
-DEFAULT_MONTHLY_BUDGET = 250000  # Default monthly budget in INR (₹2.5 Lakhs)
+DEFAULT_MONTHLY_BUDGET = 10000  # Default monthly budget in INR (₹10,000)
 TRADING_DAYS_PER_MONTH = 22  # Average trading days in a month
 MIN_DAILY_INVESTMENT_RATIO = 0.2  # Minimum investment as ratio of average (very aggressive)
 MAX_DAILY_INVESTMENT_RATIO = 3.0  # Maximum investment as ratio of average (very aggressive)
