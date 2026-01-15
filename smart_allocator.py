@@ -24,10 +24,10 @@ class SmartAllocator:
         """
         Calculate daily investment amount based on price score
         
-        Inverse relationship:
-        - Low price score (0-30) = High investment (150-200% of average)
+        VERY aggressive inverse relationship:
+        - Low price score (0-30) = MAXIMUM investment (200-300% of average)
         - Medium price score (40-60) = Average investment (80-120% of average)
-        - High price score (70-100) = Low investment (50-80% of average)
+        - High price score (70-100) = MINIMAL investment (20-50% of average)
         
         Args:
             price_score: Price score from AI analysis (0-100)
@@ -39,13 +39,13 @@ class SmartAllocator:
         inverted_score = 100 - price_score
         
         # Map inverted score to allocation multiplier
-        # Using exponential curve for more aggressive allocation at low prices
+        # Using MORE aggressive exponential curve (power of 2)
         normalized_score = inverted_score / 100  # 0 to 1
         
-        # Exponential multiplier: emphasizes buying more at low prices
+        # Very aggressive exponential multiplier
         multiplier = config.MIN_DAILY_INVESTMENT_RATIO + (
             (config.MAX_DAILY_INVESTMENT_RATIO - config.MIN_DAILY_INVESTMENT_RATIO) * 
-            (normalized_score ** 1.5)  # Exponential curve
+            (normalized_score ** 2.0)  # Steeper curve = more aggressive
         )
         
         daily_amount = self.daily_average * multiplier
