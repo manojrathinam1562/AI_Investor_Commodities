@@ -1,4 +1,3 @@
-import pandas as pd
 import pytest
 
 import config
@@ -6,6 +5,7 @@ from channels import (CHANNELS, BuyingCosts, buy_price, cost_comparison, default
                       purchase, sell_price)
 from conftest import make_prices
 from investment_tracker import InvestmentTracker
+from storage import PortfolioStore
 
 
 # --- channels --------------------------------------------------------------
@@ -74,16 +74,12 @@ def test_cost_comparison_orders_and_brokerage():
 
 # --- tracker ---------------------------------------------------------------
 
-def test_old_history_files_load_as_physical(tmp_path):
-    path = tmp_path / 'history.csv'
-    pd.DataFrame([{'date': '2025-01-02', 'commodity': 'gold', 'price': 7000.0, 'amount_invested': 7000.0,
-                   'units_bought': 1.0, 'price_score': 40, 'strategy': 'smart'}]).to_csv(path, index=False)
-    tracker = InvestmentTracker(str(path))
-    assert tracker.history['channel'].tolist() == ['physical']
+def _tracker(tmp_path, owner='local'):
+    return InvestmentTracker(PortfolioStore(f"sqlite:///{tmp_path / 'p.db'}"), owner)
 
 
 def test_holdings_grouped_by_metal_and_channel(tmp_path):
-    tracker = InvestmentTracker(str(tmp_path / 'h.csv'))
+    tracker = _tracker(tmp_path)
     tracker.add_investment('gold', 100.0, 500.0, 40, channel='etf', units=5)
     tracker.add_investment('gold', 100.0, 300.0, 40, channel='etf', units=3)
     tracker.add_investment('gold', 10000.0, 1000.0, 40, channel='physical')
@@ -94,11 +90,20 @@ def test_holdings_grouped_by_metal_and_channel(tmp_path):
     assert holdings.loc['physical', 'quantity'] == pytest.approx(0.1)
     assert holdings.loc['physical', 'roi_percent'] == pytest.approx(-10)
     # Saved and reloaded with channels intact
-    assert sorted(InvestmentTracker(str(tmp_path / 'h.csv')).history['channel']) == ['etf', 'etf', 'physical']
+    assert sorted(_tracker(tmp_path).history['channel']) == ['etf', 'etf', 'physical']
 
 
 def test_backdated_investment_counts_in_its_month(tmp_path):
-    tracker = InvestmentTracker(str(tmp_path / 'h.csv'))
+    tracker = _tracker(tmp_path)
     tracker.add_investment('gold', 100.0, 500.0, 40, channel='etf', units=5, date='2026-11-15')
     assert tracker.spent_in_month('2026-11-30') == 500
     assert tracker.spent_in_month('2026-12-01') == 0
+
+
+def test_delete_by_row(tmp_path):
+    tracker = _tracker(tmp_path)
+    for amount in (100.0, 200.0, 300.0):
+        tracker.add_investment('gold', 100.0, amount, 40)
+    assert tracker.delete_investment(1)
+    assert tracker.history['amount_invested'].tolist() == [100.0, 300.0]
+    assert not tracker.delete_investment(5)

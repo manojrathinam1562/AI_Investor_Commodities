@@ -3,7 +3,6 @@ AI Investment Tool - Streamlit Dashboard (Indian Investor Edition)
 Smart commodity investment with daily allocation - Prices in INR
 """
 import logging
-from datetime import date
 
 import numpy as np
 import pandas as pd
@@ -11,13 +10,16 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import config
+from advisor import india_today, todays_suggestion
 from ai_analysis import AIAnalysisEngine
 from backtest import FIXED, RESERVE, SMART, run_backtest
 from channels import (CHANNELS, BuyingCosts, buy_price, cost_comparison, default_costs,
                       market_prices, purchase, sell_price)
 from data_fetcher import CommodityDataFetcher
 from investment_tracker import InvestmentTracker
-from smart_allocator import SmartAllocator, remaining_trading_days
+from portfolio_analysis import timing_vs_even_sip, xirr
+from smart_allocator import SmartAllocator
+from storage import LOCAL_OWNER, PortfolioStore, database_url, describe_url
 
 logging.basicConfig(level=logging.INFO)
 
@@ -127,6 +129,44 @@ def cached_forecast_check(commodity, channel):
     return AIAnalysisEngine().evaluate_forecast(df, horizon=FORECAST_CHECK_HORIZON)
 
 
+@st.cache_resource(show_spinner=False)
+def get_store(url):
+    """One database connection pool per URL, shared across reruns."""
+    return PortfolioStore(url)
+
+
+def read_secret(name):
+    """A Streamlit secret, or None when there is no secrets file or no such secret."""
+    try:
+        return st.secrets.get(name)
+    except Exception:
+        return None
+
+
+def login_configured():
+    """True when .streamlit/secrets.toml (or the cloud's secrets) has an [auth] section."""
+    try:
+        return 'auth' in st.secrets
+    except Exception:
+        return False
+
+
+def current_owner():
+    """
+    Whose portfolio to show: the signed-in user's email when login is set up,
+    otherwise the single local portfolio. Shows a sign-in page and stops when
+    login is set up but nobody is signed in.
+    """
+    if not login_configured():
+        return LOCAL_OWNER
+    if not st.user.is_logged_in:
+        st.markdown('<p class="main-header">💰 AI Commodity Investment Tool (India)</p>', unsafe_allow_html=True)
+        st.info("🔒 Sign in to see your own plan and portfolio. Each account only sees its own records.")
+        st.button("Sign in with Google", on_click=st.login, type="primary")
+        st.stop()
+    return st.user.email
+
+
 def format_inr(amount):
     """Format amount in Indian Rupee with proper notation"""
     if amount >= 10000000:  # 1 Crore+
@@ -179,6 +219,11 @@ def main():
     if 'active_tab' not in st.session_state:
         st.session_state.active_tab = 0
 
+    owner = current_owner()
+    store = get_store(database_url(read_secret('DATABASE_URL')))
+    if owner == LOCAL_OWNER and store.migrate_legacy_csv(config.INVESTMENT_HISTORY_FILE):
+        st.toast("Imported your earlier investment history into the database.")
+
     st.markdown('<p class="main-header">💰 AI Commodity Investment Tool (India)</p>', unsafe_allow_html=True)
     st.markdown("### Smart Daily Investment Allocation for Gold & Silver - Prices in INR")
     st.markdown("---")
@@ -193,6 +238,10 @@ def main():
             label_visibility="collapsed"
         )
         st.session_state.active_tab = selected_tab
+
+        if owner != LOCAL_OWNER:
+            st.caption(f"Signed in as **{owner}**")
+            st.button("Sign out", on_click=st.logout)
 
         st.markdown("---")
 
@@ -257,7 +306,7 @@ def main():
 
     engine = AIAnalysisEngine()
     allocator = SmartAllocator(monthly_budget)
-    tracker = InvestmentTracker()
+    tracker = InvestmentTracker(store, owner)
 
     with st.spinner(f"Loading {commodity.upper()} data..."):
         df = channel_prices(commodity, channel, costs.import_duty)
@@ -267,14 +316,15 @@ def main():
         st.error(f"❌ Could not load {source} prices. Please check your internet connection.")
         return
 
-    signal = engine.generate_investment_signal(df, analysis_days=analysis_days)
-
     # Today's amount follows the daily rule, using what has been recorded this month
-    spent_this_month = tracker.spent_in_month()
-    remaining_budget = max(monthly_budget - spent_this_month, 0.0)
-    days_left = remaining_trading_days()
-    allocation_summary = allocator.get_allocation_summary(signal['price_score'], remaining_budget, days_left)
-    todays_buy = purchase(allocation_summary['daily_amount'], signal['current_price'], channel, costs)
+    suggestion = todays_suggestion(df, channel, costs, monthly_budget, analysis_days,
+                                   spent_this_month=tracker.spent_in_month(india_today()), engine=engine)
+    signal = suggestion['signal']
+    allocation_summary = suggestion['allocation']
+    todays_buy = suggestion['purchase']
+    spent_this_month = suggestion['spent_this_month']
+    remaining_budget = suggestion['remaining_budget']
+    days_left = suggestion['days_left']
 
     price_date = signal['price_date'].strftime('%d %b %Y')
     fx_line = f"💱 USD/INR: ₹{df['USDINR'].iloc[-1]:.2f}\n\n" if 'USDINR' in df.columns else ""
@@ -291,7 +341,7 @@ def main():
     elif selected_tab == 1:
         render_month_plan(df, signal, engine, allocator, remaining_budget, **context)
     elif selected_tab == 2:
-        render_portfolio(tracker, signal, todays_buy, **context)
+        render_portfolio(tracker, signal, todays_buy, store=store, **context)
     elif selected_tab == 3:
         render_backtest(**context)
     elif selected_tab == 4:
@@ -534,7 +584,7 @@ def render_gold_silver_ratio():
 def render_month_plan(df, signal, engine, allocator, remaining_budget, commodity, channel, costs,
                       monthly_budget, analysis_days):
     unit = CHANNELS[channel].unit
-    today = pd.Timestamp.today().normalize()
+    today = india_today()
     plan_dates = pd.bdate_range(today, today + pd.offsets.MonthEnd(0))
     plan_budget = remaining_budget
     if len(plan_dates) == 0:
@@ -666,7 +716,11 @@ def render_month_plan(df, signal, engine, allocator, remaining_budget, commodity
 # ---------------------------------------------------------------------------
 # Page 3: Portfolio tracker
 # ---------------------------------------------------------------------------
-def render_portfolio(tracker, signal, todays_buy, commodity, channel, costs, monthly_budget, analysis_days):
+def render_portfolio(tracker, signal, todays_buy, store, commodity, channel, costs, monthly_budget, analysis_days):
+    if tracker.owner == LOCAL_OWNER:
+        st.caption(f"🗄️ Single-user mode, saved in {describe_url(store.url)}. Anyone who can open this app sees "
+                   f"this portfolio; set up sign-in (see README) before sharing it.")
+
     col_header1, col_header2 = st.columns([3, 1])
     with col_header2:
         if st.button("🗑️ Clear All History", type="secondary"):
@@ -705,14 +759,39 @@ def render_portfolio(tracker, signal, todays_buy, commodity, channel, costs, mon
     profit = value - invested
     roi = profit / invested * 100 if invested > 0 else 0.0
 
+    today = india_today()
+    history = tracker.history
+
+    def annual_return(records, current_value):
+        if records.empty or not np.isfinite(current_value):
+            return None
+        flows = [(d, -a) for d, a in zip(records['date'], records['amount_invested'])]
+        return xirr(flows + [(today, current_value)])
+
+    def timing_edge(records, metal, ch):
+        if ch not in CHANNELS or records.empty:
+            return None
+        prices = channel_prices(metal, ch, costs_for(metal, ch).import_duty, long=True)
+        return timing_vs_even_sip(records, prices['Close'], today) if not prices.empty else None
+
+    overall_xirr = annual_return(history, value)
+
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Total Invested", format_inr(invested))
     col2.metric("Value if Sold Today", format_inr(value),
                 help="Market price, minus the resale discount for coins, bars and digital metal")
     col3.metric("Profit/Loss", f"₹{profit:,.2f}", delta=f"{roi:.2f}%")
-    col4.metric("Return", f"{'📈' if roi > 0 else '📉'} {roi:.2f}%")
+    col4.metric("Annual Return (XIRR)", f"{overall_xirr:+.1%}" if overall_xirr is not None else "n/a",
+                help="Yearly return that accounts for when each purchase was made. "
+                     "Shown once purchases span at least a month.")
 
     if not holdings.empty:
+        groups = {key: group for key, group in history.groupby(['commodity', 'channel'])}
+        holdings['xirr'] = [annual_return(groups[(m, c)], v)
+                            for m, c, v in zip(holdings['commodity'], holdings['channel'], holdings['value'])]
+        timing = [timing_edge(groups[(m, c)], m, c) for m, c in zip(holdings['commodity'], holdings['channel'])]
+        holdings['timing_edge'] = [t['edge_pct'] if t else np.nan for t in timing]
+
         st.markdown("---")
         st.subheader("📦 Holdings")
         table = pd.DataFrame({
@@ -725,10 +804,14 @@ def render_portfolio(tracker, signal, todays_buy, commodity, channel, costs, mon
             'Avg paid': holdings['average_price'].map(lambda x: f"₹{x:,.2f}"),
             'Value if sold': holdings['value'].map(lambda x: format_inr(x) if pd.notna(x) else "n/a"),
             'Return': holdings['roi_percent'].map(lambda x: f"{x:+.2f}%" if pd.notna(x) else "n/a"),
+            'Per year (XIRR)': holdings['xirr'].map(lambda x: f"{x:+.1%}" if x is not None and pd.notna(x) else "n/a"),
+            'Your days vs even': holdings['timing_edge'].map(lambda x: f"{x:+.2f}%" if pd.notna(x) else "n/a"),
         })
         st.dataframe(table, use_container_width=True, hide_index=True)
         st.caption("Coins, bars and digital metal start below zero: GST and the seller's premium are paid "
-                   "upfront and are not returned when selling.")
+                   "upfront and are not returned when selling. **Your days vs even** compares the market price "
+                   "on the days you bought with spreading the same money evenly over the same months "
+                   "(positive = your days were cheaper).")
 
     st.markdown("---")
     st.subheader("📅 Investment History")
@@ -761,6 +844,19 @@ def render_portfolio(tracker, signal, todays_buy, commodity, channel, costs, mon
     else:
         st.info("No investments recorded yet. Start investing using the 'Record Investment' section below!")
 
+    with st.expander("📁 Import / export"):
+        st.download_button("⬇️ Download as CSV", tracker.export_csv(), file_name="portfolio.csv",
+                           mime="text/csv", disabled=tracker.history.empty)
+        uploaded = st.file_uploader("Add records from a CSV file", type="csv",
+                                    help="A file downloaded here, or the old data/investment_history.csv")
+        if uploaded is not None and st.button("Import records"):
+            try:
+                added = tracker.import_csv(uploaded)
+                st.success(f"✅ Imported {added} record{'s' if added != 1 else ''}.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"❌ Could not import that file: {e}")
+
     st.markdown("---")
     st.subheader("➕ Record New Investment")
     st.caption("Enter what you actually paid, including GST, premium, stamp duty and brokerage, and what you "
@@ -778,7 +874,8 @@ def render_portfolio(tracker, signal, todays_buy, commodity, channel, costs, mon
             inv_amount = st.number_input("Amount paid (₹)", min_value=1.0,
                                          value=float(round(todays_buy['spend'], 2)) if todays_buy['spend'] > 0 else 1000.0,
                                          step=100.0, key="inv_amount")
-            inv_date = st.date_input("Date", value=date.today(), max_value=date.today(), key="inv_date")
+            inv_date = st.date_input("Date", value=india_today().date(), max_value=india_today().date(),
+                                     key="inv_date")
         with col3:
             inv_quantity = st.number_input("Grams or units received", min_value=0.0001,
                                            value=float(todays_buy['quantity']) if todays_buy['quantity'] > 0 else 1.0,

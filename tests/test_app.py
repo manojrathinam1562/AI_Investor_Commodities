@@ -26,6 +26,7 @@ def app(monkeypatch, tmp_path):
     monkeypatch.setattr(data_fetcher.CommodityDataFetcher, 'get_commodity_data', fake_data)
     monkeypatch.setattr(data_fetcher.CommodityDataFetcher, 'get_etf_data', fake_etf)
     monkeypatch.setattr(config, 'INVESTMENT_HISTORY_FILE', str(tmp_path / 'history.csv'))
+    monkeypatch.setenv('DATABASE_URL', f"sqlite:///{tmp_path / 'portfolio.db'}")
     at = AppTest.from_file(APP, default_timeout=120)
     at.run()
     return at
@@ -64,3 +65,42 @@ def test_analysis_page_shows_todays_amount(app):
     assert 'Invest Today' in labels
     app.sidebar.slider[0].set_value(200).run()
     assert not app.exception, app.exception
+
+
+AUTH_SECRETS = {'redirect_uri': 'http://localhost:8501/oauth2callback', 'cookie_secret': 'test-secret',
+                'client_id': 'id', 'client_secret': 'secret',
+                'server_metadata_url': 'https://accounts.google.com/.well-known/openid-configuration'}
+
+
+def _fresh_app():
+    return AppTest.from_file(APP, default_timeout=120)
+
+
+def test_sign_in_page_when_login_is_set_up_and_nobody_signed_in(app):
+    at = _fresh_app()
+    at.secrets['auth'] = AUTH_SECRETS
+    at.user = {'is_logged_in': False}
+    at.run()
+    assert not at.exception, at.exception
+    assert any('Sign in with Google' in str(b.label) for b in at.button)
+    assert not at.metric  # nothing else is shown
+
+
+def test_signed_in_users_only_see_their_own_records(app):
+    for email, amount in (('asha@example.com', 1500.0), ('ravi@example.com', 2700.0)):
+        at = _fresh_app()
+        at.secrets['auth'] = AUTH_SECRETS
+        at.user = {'is_logged_in': True, 'email': email}
+        at.run()
+        at.sidebar.radio(key='tab_nav').set_value(2).run()
+        at.number_input(key='inv_amount').set_value(amount)
+        [b for b in at.button if 'Record Investment' in str(b.label)][0].click().run()
+        assert not at.exception, at.exception
+        assert any(email in c.value for c in at.sidebar.caption)
+
+    at = _fresh_app()
+    at.secrets['auth'] = AUTH_SECRETS
+    at.user = {'is_logged_in': True, 'email': 'asha@example.com'}
+    at.run()
+    assert any('₹1,500.00 recorded' in c.value for c in at.caption)
+    assert not any('₹2,700.00' in c.value or '₹4,200.00' in c.value for c in at.caption)

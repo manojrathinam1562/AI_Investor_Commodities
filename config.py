@@ -100,6 +100,10 @@ DEFAULT_ANALYSIS_DAYS = 60
 # plus indicator warm-up)
 ANALYSIS_HISTORY_DAYS = 730
 
-# File paths
+# Storage
 DATA_DIR = "data"
+# Where portfolios are kept. Override with the DATABASE_URL environment
+# variable (or Streamlit secret), e.g. a hosted Postgres database.
+DATABASE_URL = "sqlite:///data/portfolio.db"
+# Old CSV history from earlier versions; copied into the database once
 INVESTMENT_HISTORY_FILE = "data/investment_history.csv"

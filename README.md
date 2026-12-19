@@ -9,7 +9,9 @@ Smart daily investment allocation for Gold & Silver: invest more of your monthly
 - **Rest-of-month plan**: Projected amounts for the remaining trading days, with a forecast that is checked against "the price stays the same"
 - **Backtest**: Replays up to 15 years, month by month, comparing Smart investing with a Fixed SIP (same amount every day)
 - **Where to Buy**: Compares what ETFs, digital metal and coins/bars cost over your holding period
-- **Portfolio tracking**: Holdings by metal and way of buying, valued at what they would fetch if sold today
+- **Portfolio tracking**: Holdings by metal and way of buying, valued at what they would fetch if sold today, with annual return (XIRR) and a check of whether your buying days beat spreading the money evenly
+- **Saved and private**: Records in a database (SQLite locally, Postgres when deployed), with optional Google sign-in so each person sees only their own
+- **Daily alert**: Today's suggestion by Telegram or email every weekday morning, from GitHub Actions
 - **Mobile ready**: Works on phones, tablets, desktops - add to home screen!
 
 ## 🚀 Quick Start
@@ -77,6 +79,41 @@ Since both strategies invest the same amount each month, the only difference is 
 
 Buying every day through a broker that charges ₹20 per order costs 4.4% of a ₹10,000 monthly budget; the app warns about this.
 
+## 🗄️ Saving Your Portfolio
+
+Records are kept in a database, not a CSV file:
+
+- **On your computer**: a SQLite file, `data/portfolio.db`, created automatically. Records from the old `data/investment_history.csv` are copied in on first run, and the file is renamed to `investment_history.csv.imported`.
+- **Deployed** (Streamlit Cloud wipes its disk on restart): set `DATABASE_URL` to a hosted Postgres database, as an environment variable or a Streamlit secret. See [DEPLOY.md](DEPLOY.md).
+
+**Portfolio Tracker → Import / export** downloads your records as CSV and uploads them again, for example to move between databases.
+
+## 🔒 Sign-in
+
+Without sign-in the app has one shared portfolio, which is fine on your own computer. To give each person their own portfolio, add an `[auth]` section to `.streamlit/secrets.toml` (or the cloud app's Secrets). The app then asks visitors to sign in with Google, and every record is stored under the signed-in email address. Setup steps are in [DEPLOY.md](DEPLOY.md).
+
+## 🔔 Daily Alert
+
+`daily_alert.py` sends today's suggestion by Telegram and/or email, and `.github/workflows/daily-alert.yml` runs it at 08:47 IST every weekday. To turn it on, in the GitHub repository open **Settings → Secrets and variables → Actions**:
+
+| Name | Kind | What to put |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | Secret | Token from [@BotFather](https://t.me/BotFather) (`/newbot`) |
+| `TELEGRAM_CHAT_ID` | Secret | Your chat ID: send your bot a message, then open `https://api.telegram.org/bot<token>/getUpdates` and copy `chat.id` |
+| `SMTP_USER`, `SMTP_PASSWORD` | Secret | For email instead of (or as well as) Telegram; with Gmail use an [app password](https://support.google.com/accounts/answer/185833) |
+| `SMTP_HOST`, `ALERT_EMAIL_TO` | Variable | e.g. `smtp.gmail.com` and your address (`SMTP_PORT` defaults to 587) |
+| `DATABASE_URL` | Secret | Optional: the app's Postgres database, so the alert knows what you already bought this month |
+| `ALERT_OWNER` | Variable | With sign-in, your sign-in email (default `local`) |
+| `ALERT_MONTHLY_BUDGET`, `ALERT_COMMODITY`, `ALERT_CHANNEL` | Variable | Your plan, e.g. `10000`, `gold`, `etf` |
+
+Without `DATABASE_URL`, the alert assumes you followed every suggestion so far this month. Test it from the **Actions** tab with **Run workflow**, or locally:
+
+```bash
+python daily_alert.py --dry-run --force
+```
+
+GitHub runs scheduled workflows only from the default branch, and pauses them in public repositories after 60 days without commits.
+
 ## 📊 Data Sources
 
 - **Gold/Silver Prices**: COMEX (GC=F, SI=F) via Yahoo Finance
@@ -108,6 +145,11 @@ AI_Investor_Commodities/
 ├── channels.py               # Ways of buying: prices, costs, whole units
 ├── backtest.py               # Month-by-month replay of the strategies
 ├── investment_tracker.py     # Portfolio tracking
+├── storage.py                # Database (SQLite or Postgres), one portfolio per owner
+├── advisor.py                # Today's suggestion, shared by app and alert
+├── portfolio_analysis.py     # XIRR and buying-day check
+├── daily_alert.py            # Telegram / email alert
+├── .github/workflows/        # Daily alert schedule
 ├── tests/                    # pytest suite (generated prices, no network)
 ├── requirements.txt          # Python dependencies
 ├── requirements-dev.txt      # + test dependencies

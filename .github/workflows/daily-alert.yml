@@ -1,0 +1,48 @@
+name: Daily investment alert
+
+# Sends today's suggestion by Telegram and/or email. Set it up with the
+# repository's Settings -> Secrets and variables -> Actions (see README).
+on:
+  schedule:
+    - cron: '17 3 * * 1-5'  # 08:47 IST, Monday to Friday (GitHub may start it a few minutes late)
+  workflow_dispatch:         # "Run workflow" button, to test the setup
+
+permissions:
+  contents: read
+
+jobs:
+  alert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Send alert
+        run: python daily_alert.py
+        env:
+          # Plan (repository variables; all optional)
+          ALERT_MONTHLY_BUDGET: ${{ vars.ALERT_MONTHLY_BUDGET }}
+          ALERT_COMMODITY: ${{ vars.ALERT_COMMODITY }}
+          ALERT_CHANNEL: ${{ vars.ALERT_CHANNEL }}
+          ALERT_ANALYSIS_DAYS: ${{ vars.ALERT_ANALYSIS_DAYS }}
+          ALERT_IMPORT_DUTY: ${{ vars.ALERT_IMPORT_DUTY }}
+          ALERT_BROKERAGE: ${{ vars.ALERT_BROKERAGE }}
+          ALERT_OWNER: ${{ vars.ALERT_OWNER }}
+          ALERT_EMAIL_TO: ${{ vars.ALERT_EMAIL_TO }}
+          ALERT_EMAIL_FROM: ${{ vars.ALERT_EMAIL_FROM }}
+          SMTP_HOST: ${{ vars.SMTP_HOST }}
+          SMTP_PORT: ${{ vars.SMTP_PORT }}
+          # Secrets
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}

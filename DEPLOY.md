@@ -33,6 +33,27 @@ git push -u origin main
    - **Main file path**: app.py
 5. Click "Deploy"
 
+## Step 2b: Keep Portfolios Safe (before sharing the link)
+
+Streamlit Cloud wipes the app's disk whenever it restarts, so the default SQLite file loses your records. Before relying on the Portfolio page:
+
+1. **Create a free Postgres database** with any hosted provider (for example Supabase or Neon) and copy its connection string, which looks like `postgresql://user:password@host:5432/dbname`.
+2. In Streamlit Cloud, open the app's **Settings → Secrets** and add:
+   ```toml
+   DATABASE_URL = "postgresql://user:password@host:5432/dbname"
+   ```
+3. **Add sign-in** so each person sees only their own records (otherwise everyone with the link shares one portfolio). In Google Cloud Console create an OAuth client ("Web application") with the redirect URI `https://your-app-name.streamlit.app/oauth2callback`, then add to the same Secrets box:
+   ```toml
+   [auth]
+   redirect_uri = "https://your-app-name.streamlit.app/oauth2callback"
+   cookie_secret = "a long random string"
+   client_id = "your-client-id.apps.googleusercontent.com"
+   client_secret = "your-client-secret"
+   server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+   ```
+
+Already have records in `data/investment_history.csv` from an older version? Run the app locally once (it copies them into the database), or use **Portfolio Tracker → Import / export** to upload the file.
+
 ## Step 3: Mobile Access
 
 Once deployed, your app will have a URL like:
@@ -58,7 +79,6 @@ Once deployed, your app will have a URL like:
 
 - ✅ Mobile-responsive CSS (works on all screen sizes)
 - ✅ Touch-friendly buttons (48px minimum)
-- ✅ Streamlit Cloud config (.streamlit/config.toml)
 - ✅ Dependencies listed (requirements.txt)
 - ✅ Professional theme (blue accents, clean layout)
 
@@ -96,7 +116,7 @@ Streamlit Cloud auto-deploys on push!
 
 ## 💡 Tips
 
-- **Share URL**: Send the streamlit.app URL to anyone
+- **Share URL**: Set up sign-in (Step 2b) first, or everyone with the link sees the same portfolio
 - **Free Tier**: Handles ~1000 views/month easily
 - **Always Available**: Cloud hosting means 24/7 access
 - **No Server Needed**: Everything runs on Streamlit's infrastructure
