@@ -102,3 +102,35 @@ def timing_vs_even_sip(purchases, prices, today=None):
         'even_avg_price': even_avg,
         'edge_pct': (even_avg - your_avg) / even_avg * 100,
     }
+
+
+def lot_values(records, channel_key, costs, prices):
+    """
+    Rupees each purchase would fetch if sold today.
+
+    Args:
+        records: Purchases of one metal through one route (units_bought,
+            purity, price paid per unit and date)
+        channel_key: The route
+        costs: BuyingCosts of the route (for the resale discount)
+        prices: Market prices for the route, oldest first: ETF per unit for
+            ETFs and mutual funds, pure metal per gram for the others
+
+    Returns:
+        Series of values with the records' index, or None without prices.
+        Mutual fund NAVs are not available, so a fund purchase is valued at
+        the NAV paid times the ETF's change since the purchase date.
+    """
+    from channels import sell_price
+
+    prices = prices.dropna()
+    if prices.empty:
+        return None
+    now = float(prices.iloc[-1])
+    if channel_key == 'mutual_fund':
+        dates = pd.to_datetime(records['date']).dt.normalize()
+        position = prices.index.searchsorted(dates, side='right') - 1
+        at_purchase = pd.Series(np.where(position >= 0, prices.to_numpy()[np.clip(position, 0, None)], np.nan),
+                                index=records.index)
+        return records['units_bought'] * records['price'] * now / at_purchase
+    return records['units_bought'] * records['purity'] * sell_price(now, channel_key, costs)

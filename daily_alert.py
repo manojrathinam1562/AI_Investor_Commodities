@@ -1,19 +1,23 @@
 """
-Daily alert - sends today's investment suggestion by Telegram and/or email
+Purchase reminder - on your plan's purchase days, sends what to buy by
+Telegram and/or email
 
 Meant to run every weekday morning from GitHub Actions
-(.github/workflows/daily-alert.yml), but works anywhere:
+(.github/workflows/daily-alert.yml); on other days it sends nothing. Works
+anywhere:
 
     python daily_alert.py --dry-run     # print the message, send nothing
+    python daily_alert.py --dry-run --force   # even if today is not a purchase day
 
 Settings come from environment variables; empty ones use the defaults.
 
 Plan:
     ALERT_MONTHLY_BUDGET   Rupees per month (default: config.DEFAULT_MONTHLY_BUDGET)
     ALERT_COMMODITY        gold or silver (default: gold)
-    ALERT_CHANNEL          physical, digital or etf (default: config.DEFAULT_CHANNEL)
-    ALERT_ANALYSIS_DAYS    Price score window in trading days (default: config.DEFAULT_ANALYSIS_DAYS)
-    ALERT_IMPORT_DUTY      Import duty in % for physical/digital (default: config.IMPORT_DUTY)
+    ALERT_CHANNEL          etf, mutual_fund, digital or physical (default: config.DEFAULT_CHANNEL)
+    ALERT_FREQUENCY        monthly, weekly or daily (default: config.DEFAULT_FREQUENCY)
+    ALERT_BUY_DAY          Day of the month (monthly) or 0-4 for Monday-Friday (weekly)
+    ALERT_IMPORT_DUTY      Import duty in % for digital/physical (default: config.IMPORT_DUTY)
     ALERT_BROKERAGE        ETF brokerage per order in rupees (default: config.CHANNEL_DEFAULTS)
 
 Where to send (set one or both):
@@ -22,11 +26,10 @@ Where to send (set one or both):
     ALERT_EMAIL_TO (comma-separated), ALERT_EMAIL_FROM (default: SMTP_USER)
 
 What was already bought this month:
-    DATABASE_URL           The app's database; without it the alert assumes
-                           every suggestion this month was followed
-    ALERT_OWNER            Whose records to read (default: local, the
-                           single-user portfolio; use your sign-in email if
-                           the app has login)
+    DATABASE_URL           The app's database; without it the reminder assumes
+                           every planned purchase so far this month was made
+    ALERT_OWNER            Whose records to read (default: local; with sign-in,
+                           your sign-in email)
 """
 import argparse
 import logging
@@ -39,9 +42,10 @@ from email.message import EmailMessage
 import requests
 
 import config
-from advisor import india_today, todays_suggestion
-from channels import CHANNELS, buy_price, default_costs, market_prices, sell_price
+from advisor import india_today, plan_status
+from channels import CHANNELS, PLAN_CHANNELS, buy_price, default_costs, market_prices
 from data_fetcher import CommodityDataFetcher
+from plan import FREQUENCIES, describe
 
 logger = logging.getLogger('daily_alert')
 
@@ -57,13 +61,18 @@ def env(name, default=None):
 def load_settings():
     commodity = env('ALERT_COMMODITY', 'gold').lower()
     channel = env('ALERT_CHANNEL', config.DEFAULT_CHANNEL).lower()
+    frequency = env('ALERT_FREQUENCY', config.DEFAULT_FREQUENCY).lower()
     if commodity not in ('gold', 'silver'):
         raise SystemExit(f"ALERT_COMMODITY must be gold or silver, not {commodity!r}")
-    if channel not in CHANNELS:
-        raise SystemExit(f"ALERT_CHANNEL must be one of {', '.join(CHANNELS)}, not {channel!r}")
+    if channel not in PLAN_CHANNELS:
+        raise SystemExit(f"ALERT_CHANNEL must be one of {', '.join(PLAN_CHANNELS)}, not {channel!r}")
+    if frequency not in FREQUENCIES:
+        raise SystemExit(f"ALERT_FREQUENCY must be one of {', '.join(FREQUENCIES)}, not {frequency!r}")
+    default_day = config.DEFAULT_BUY_DAY_OF_MONTH if frequency == 'monthly' else config.DEFAULT_BUY_WEEKDAY
+    buy_day = int(env('ALERT_BUY_DAY', default_day))
 
     costs = default_costs(channel, commodity)
-    if env('ALERT_IMPORT_DUTY') and channel != 'etf':
+    if env('ALERT_IMPORT_DUTY') and CHANNELS[channel].price_source == 'comex':
         costs = replace(costs, import_duty=float(env('ALERT_IMPORT_DUTY')) / 100)
     if env('ALERT_BROKERAGE') and channel == 'etf':
         costs = replace(costs, brokerage_per_order=float(env('ALERT_BROKERAGE')))
@@ -71,16 +80,17 @@ def load_settings():
     return {
         'commodity': commodity,
         'channel': channel,
+        'frequency': frequency,
+        'buy_day': buy_day,
         'costs': costs,
         'monthly_budget': float(env('ALERT_MONTHLY_BUDGET', config.DEFAULT_MONTHLY_BUDGET)),
-        'analysis_days': int(env('ALERT_ANALYSIS_DAYS', config.DEFAULT_ANALYSIS_DAYS)),
         'owner': env('ALERT_OWNER', 'local'),
     }
 
 
 def load_prices(commodity, channel, costs, fetcher=None):
     fetcher = fetcher or CommodityDataFetcher()
-    if channel == 'etf':
+    if CHANNELS[channel].price_source == 'etf':
         return fetcher.get_etf_data(commodity, config.ANALYSIS_HISTORY_DAYS)
     return market_prices(fetcher.get_commodity_data(commodity, config.ANALYSIS_HISTORY_DAYS), channel, costs)
 
@@ -98,45 +108,38 @@ def inr(amount):
     return f"₹{amount:,.2f}"
 
 
-def build_message(suggestion, commodity, channel, costs, monthly_budget):
+def build_message(status, settings):
     """Plain-text message (no Markdown, so Telegram shows it as is)."""
-    signal = suggestion['signal']
-    allocation = suggestion['allocation']
-    bought = suggestion['purchase']
+    commodity, channel, costs = settings['commodity'], settings['channel'], settings['costs']
+    upcoming, bought, signal = status['next'], status['purchase'], status['signal']
     price = signal['current_price']
-    today = suggestion['today']
-    unit = CHANNELS[channel].unit
+    when = "today" if upcoming['is_today'] else f"on {upcoming['date']:%a %d %b}"
 
-    lines = [
-        f"💰 {commodity.title()} · {today:%a %d %b %Y}",
-        f"Price score {signal['price_score']:.0f}/100: {signal['recommendation']}",
-        "",
-    ]
-
-    if suggestion['remaining_budget'] <= 0:
-        lines.append(f"✅ This month's budget of {inr(monthly_budget)} is already invested. Nothing to buy today.")
-    elif channel == 'etf':
+    lines = [f"💰 {commodity.title()} plan · {status['today']:%a %d %b %Y}", ""]
+    if channel == 'etf':
         symbol = config.ETF_SYMBOLS[commodity].replace('.NS', '')
         if bought['quantity'] < 1:
-            lines.append(f"🛒 Today: skip. {inr(allocation['daily_amount'])} is less than one {symbol} unit "
-                         f"(₹{price:,.2f}). The money stays in this month's budget.")
+            lines.append(f"🛒 Purchase {when}: {inr(upcoming['amount'])} is less than one {symbol} unit "
+                         f"(₹{price:,.2f}); it stays in the budget.")
         else:
-            lines.append(f"🛒 Today: buy {int(bought['quantity'])} units of {symbol} for {inr(bought['spend'])} "
-                         f"(₹{price:,.2f} per unit at the last close).")
+            lines.append(f"🛒 Purchase {when}: {int(bought['quantity'])} units of {symbol} for about "
+                         f"{inr(bought['spend'])} (₹{price:,.2f} per unit at the last close).")
+    elif channel == 'mutual_fund':
+        lines.append(f"🛒 Purchase {when}: invest {inr(upcoming['amount'])} in your {commodity} fund.")
     else:
-        lines.append(f"🛒 Today: {inr(bought['spend'])} buys {bought['quantity']:.4f} g "
-                     f"at about {inr(buy_price(price, channel, costs))}/g including GST and premium "
-                     f"(market {inr(price)}/g; sells back for about {inr(sell_price(price, channel, costs))}/g).")
+        lines.append(f"🛒 Purchase {when}: {inr(bought['spend'])} buys about {bought['quantity']:.4f} g at "
+                     f"{inr(buy_price(price, channel, costs))}/g including GST and premium.")
 
-    source = ("assuming you followed every suggestion this month" if suggestion['spent_is_assumed']
-              else "from your recorded investments")
+    source = ("assuming earlier planned purchases were made" if status['spent_is_assumed']
+              else "from your recorded purchases")
     lines += [
-        f"That is {allocation['multiplier']:.2f}× the base amount of {inr(allocation['base_amount'])}.",
+        f"Budget left this month: {inr(upcoming['budget_left'])} of {inr(settings['monthly_budget'])}, "
+        f"{upcoming['purchases_left']} purchase{'s' if upcoming['purchases_left'] != 1 else ''} left ({source}).",
         "",
-        f"Budget left this month: {inr(suggestion['remaining_budget'])} of {inr(monthly_budget)} over "
-        f"{suggestion['days_left']} trading day{'s' if suggestion['days_left'] != 1 else ''} ({source}).",
-        f"Prices as of {signal['price_date']:%d %b %Y}; per {unit}, {CHANNELS[channel].label}.",
-        "Educational tool, not financial advice.",
+        f"Price context: {commodity} is {signal['price_level']} compared with the last "
+        f"{signal['analysis_days']} trading days. This describes the past, not the future.",
+        f"Plan: {describe(settings['frequency'], settings['buy_day']).lower()}, {CHANNELS[channel].label}.",
+        "Calculated from your own plan; not investment advice.",
     ]
     return "\n".join(lines)
 
@@ -150,7 +153,6 @@ def send_telegram(token, chat_id, text):
         # The error text can include the URL, which contains the bot token
         raise RuntimeError(f"Could not reach Telegram ({type(e).__name__})") from None
     if response.status_code != 200:
-        # Never log the URL: it contains the bot token
         raise RuntimeError(f"Telegram refused the message (HTTP {response.status_code}): {response.text[:200]}")
 
 
@@ -188,15 +190,11 @@ def destinations():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--dry-run', action='store_true', help="Print the message instead of sending it")
-    parser.add_argument('--force', action='store_true', help="Run on a weekend too")
+    parser.add_argument('--force', action='store_true', help="Send even if today is not a purchase day")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
 
     today = india_today()
-    if today.weekday() >= 5 and not args.force:
-        logger.info("Weekend in India: no alert.")
-        return 0
-
     settings = load_settings()
     targets = destinations()
     if not targets and not args.dry_run:
@@ -209,17 +207,19 @@ def main(argv=None):
         logger.error("Could not load prices for %s (%s).", settings['commodity'], settings['channel'])
         return 1
 
-    suggestion = todays_suggestion(
-        prices, settings['channel'], settings['costs'], settings['monthly_budget'], settings['analysis_days'],
-        spent_this_month=recorded_spend(settings['owner'], today), today=today)
-    text = build_message(suggestion, settings['commodity'], settings['channel'], settings['costs'],
-                         settings['monthly_budget'])
+    status = plan_status(prices, settings['channel'], settings['costs'], settings['monthly_budget'],
+                         settings['frequency'], settings['buy_day'],
+                         spent_this_month=recorded_spend(settings['owner'], today), today=today)
+    if not status['next']['is_today'] and not args.force:
+        logger.info("Not a purchase day; next purchase %s.", f"{status['next']['date']:%a %d %b %Y}")
+        return 0
 
+    text = build_message(status, settings)
     if args.dry_run:
         print(text)
         return 0
 
-    subject = f"{settings['commodity'].title()} today: {inr(suggestion['purchase']['spend'])}"
+    subject = f"{settings['commodity'].title()} purchase today: {inr(status['purchase']['spend'])}"
     failures = 0
     for target in targets:
         try:

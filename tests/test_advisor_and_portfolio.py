@@ -2,56 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from advisor import plan_followed_spend, todays_suggestion
-from ai_analysis import AIAnalysisEngine
-from channels import BuyingCosts
-from conftest import make_prices
-from portfolio_analysis import timing_vs_even_sip, xirr
-from smart_allocator import SmartAllocator
-
-NO_COSTS = BuyingCosts()
-
-
-# --- advisor -----------------------------------------------------------------
-
-def test_recorded_spend_is_used_when_given(prices):
-    s = todays_suggestion(prices, 'physical', NO_COSTS, 10000, 60, spent_this_month=4000, today='2024-12-16')
-    assert not s['spent_is_assumed']
-    assert s['remaining_budget'] == 6000
-    assert s['days_left'] == 12  # Mon 16 to Tue 31 Dec 2024
-    assert s['allocation']['daily_amount'] == pytest.approx(6000 / 12 * s['allocation']['multiplier'])
-
-
-def test_without_records_assumes_the_plan_was_followed(prices):
-    s = todays_suggestion(prices, 'physical', NO_COSTS, 10000, 60, today='2024-12-16')
-    assert s['spent_is_assumed']
-    assert 0 < s['spent_this_month'] < 10000
-    # Matches replaying the rule over 2-13 Dec by hand
-    engine, allocator = AIAnalysisEngine(), SmartAllocator(10000)
-    scores = engine.price_score_series(prices, 60)
-    expected = plan_followed_spend(prices, scores, allocator, 'physical', NO_COSTS, '2024-12-16')
-    assert s['spent_this_month'] == pytest.approx(expected)
-
-
-def test_first_trading_day_of_month_has_full_budget(prices):
-    s = todays_suggestion(prices, 'physical', NO_COSTS, 10000, 60, today='2024-12-02')
-    assert s['spent_this_month'] == 0
-    assert s['remaining_budget'] == 10000
-
-
-def test_etf_suggestion_is_whole_units():
-    etf = make_prices(base=95.0)
-    s = todays_suggestion(etf, 'etf', BuyingCosts(stamp_duty=0.00015), 10000, 60, today='2024-12-16')
-    assert s['purchase']['quantity'] == int(s['purchase']['quantity'])
-    assert s['purchase']['spend'] <= s['allocation']['daily_amount']
-
-
-def test_same_answer_as_backtest_rule_for_past_days(prices):
-    # plan_followed_spend uses the previous day's score, like the backtest
-    allocator = SmartAllocator(10000)
-    scores = pd.Series(50.0, index=prices.index)
-    spent = plan_followed_spend(prices, scores, allocator, 'physical', NO_COSTS, '2024-12-03')
-    assert spent == pytest.approx(10000 / 22 * allocator.multiplier(50))  # one day: Mon 2 Dec, 22 weekdays left
+from portfolio_analysis import lot_values, timing_vs_even_sip, xirr
 
 
 # --- XIRR --------------------------------------------------------------------
@@ -107,3 +58,33 @@ def test_purchases_before_price_history_give_none():
     prices = _month_prices()
     old = pd.DataFrame({'date': ['2020-01-01'], 'amount_invested': [100.0]})
     assert timing_vs_even_sip(old, prices) is None
+
+
+# --- valuing purchases -----------------------------------------------------------
+
+def _records(**columns):
+    return pd.DataFrame(columns)
+
+
+def test_jewellery_valued_by_purity_and_resale_discount():
+    from channels import BuyingCosts
+    prices = pd.Series([10000.0], index=[pd.Timestamp('2026-12-18')])
+    records = _records(date=['2026-01-01'], units_bought=[10.0], purity=[22 / 24], price=[12000.0])
+    value = lot_values(records, 'jewellery', BuyingCosts(sell_discount=0.03), prices)
+    assert value.iloc[0] == pytest.approx(10 * 22 / 24 * 10000 * 0.97)
+
+
+def test_mutual_fund_valued_by_etf_change_since_purchase():
+    from channels import BuyingCosts
+    index = pd.to_datetime(['2026-01-02', '2026-06-01', '2026-12-18'])
+    etf = pd.Series([80.0, 90.0, 100.0], index=index)
+    records = _records(date=['2026-01-03', '2026-06-01'], units_bought=[50.0, 10.0], purity=[1.0, 1.0],
+                       price=[20.0, 25.0])
+    values = lot_values(records, 'mutual_fund', BuyingCosts(), etf)
+    assert values.tolist() == pytest.approx([50 * 20 * 100 / 80, 10 * 25 * 100 / 90])
+
+
+def test_no_prices_means_unknown_value():
+    from channels import BuyingCosts
+    records = _records(date=['2026-01-01'], units_bought=[1.0], purity=[1.0], price=[100.0])
+    assert lot_values(records, 'etf', BuyingCosts(), pd.Series(dtype=float)) is None

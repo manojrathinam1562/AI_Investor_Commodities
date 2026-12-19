@@ -64,19 +64,6 @@ def test_rsi_handles_one_way_moves():
     assert np.isnan(engine.calculate_rsi(flat).iloc[-1])
 
 
-def test_forecast_returns_requested_trading_days(prices):
-    predictions = engine.predict_future_prices(prices, days_ahead=22)
-    assert len(predictions) == 22
-    dates = [pd.Timestamp(p['date']) for p in predictions]
-    assert all(d.weekday() < 5 for d in dates)
-    assert dates[0] > prices.index[-1]
-    assert all(p['price_lower'] <= p['predicted_price'] <= p['price_upper'] for p in predictions)
-
-
-def test_forecast_needs_enough_history(prices):
-    assert engine.predict_future_prices(prices.tail(30)) is None
-
-
 def test_forecast_check_reports_both_errors(prices):
     check = engine.evaluate_forecast(prices, horizon=10)
     assert check['n_tests'] > 0
@@ -85,18 +72,20 @@ def test_forecast_check_reports_both_errors(prices):
     assert 0 <= check['direction_hit_pct'] <= 100
 
 
-def test_trend_prediction_runs(prices):
-    assert engine.predict_trend(prices) in {'up', 'down', 'neutral'}
-
-
 def test_signal_on_full_history(prices):
     signal = engine.generate_investment_signal(prices, analysis_days=60)
     assert 0 <= signal['price_score'] <= 100
     assert set(signal['score_components']) == set(config.SCORE_WEIGHTS)
     assert signal['min_price'] == prices['Close'].tail(60).min()
+    assert signal['price_level'] in {'low', 'a little below average', 'about average', 'a little above average', 'high'}
+    assert 'recommendation' not in signal and 'trend' not in signal
 
 
 def test_flat_prices_score_neutral():
     flat = make_prices(kind='flat')
     signal = engine.generate_investment_signal(flat, analysis_days=60)
     assert 30 <= signal['price_score'] <= 70
+
+
+def test_forecast_needs_enough_history(prices):
+    assert engine.evaluate_forecast(prices.tail(40), horizon=10) is None

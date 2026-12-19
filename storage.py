@@ -16,7 +16,7 @@ import os
 
 import pandas as pd
 from sqlalchemy import (Column, DateTime, Float, Integer, MetaData, String, Table, create_engine, delete,
-                        func, insert, select)
+                        func, insert, inspect, select, text)
 
 import config
 
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 LOCAL_OWNER = 'local'
 DEFAULT_CHANNEL = 'physical'
 RECORD_COLUMNS = ['date', 'commodity', 'channel', 'price', 'amount_invested', 'units_bought',
-                  'price_score', 'strategy']
+                  'purity', 'price_score', 'strategy']
 
 metadata = MetaData()
 investments = Table(
@@ -38,6 +38,7 @@ investments = Table(
     Column('price', Float, nullable=False),
     Column('amount_invested', Float, nullable=False),
     Column('units_bought', Float, nullable=False),
+    Column('purity', Float),  # Share of pure metal: 1 for coins, bars, digital; 22/24 for 22K jewellery
     Column('price_score', Float),
     Column('strategy', String(32)),
 )
@@ -74,6 +75,15 @@ class PortfolioStore:
                 os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self.engine = create_engine(self.url, pool_pre_ping=True)
         metadata.create_all(self.engine)
+        self._add_missing_columns()
+
+    def _add_missing_columns(self):
+        """Bring databases made by earlier versions up to date (adds the purity column)."""
+        existing = {c['name'] for c in inspect(self.engine).get_columns('investments')}
+        if 'purity' not in existing:
+            with self.engine.begin() as conn:
+                conn.execute(text("ALTER TABLE investments ADD COLUMN purity FLOAT"))
+            logger.info("Added the purity column to the investments table")
 
     def load(self, owner):
         """All records of ``owner``, oldest first, with an ``id`` column."""
@@ -84,6 +94,7 @@ class PortfolioStore:
         df = pd.DataFrame(rows, columns=['id', 'owner'] + RECORD_COLUMNS)
         df = df.drop(columns=['owner'])
         df['date'] = pd.to_datetime(df['date'])
+        df['purity'] = pd.to_numeric(df['purity']).fillna(1.0)
         return df.reset_index(drop=True)
 
     def count(self, owner):
@@ -130,6 +141,8 @@ class PortfolioStore:
             frame['units_bought'] = frame['amount_invested'] / frame['price']
         if 'channel' not in frame:
             frame['channel'] = DEFAULT_CHANNEL
+        if 'purity' not in frame:
+            frame['purity'] = 1.0
         if 'price_score' not in frame:
             frame['price_score'] = None
         if 'strategy' not in frame:
@@ -178,6 +191,7 @@ def _clean_record(owner, record):
         'price': number(record['price'], 0.0),
         'amount_invested': number(record['amount_invested'], 0.0),
         'units_bought': number(record.get('units_bought'), 0.0),
+        'purity': number(record.get('purity'), 1.0),
         'price_score': number(record.get('price_score')),
         'strategy': strategy if isinstance(strategy, str) and strategy else 'smart',
     }

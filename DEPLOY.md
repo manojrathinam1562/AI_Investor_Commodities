@@ -52,7 +52,7 @@ Streamlit Cloud wipes the app's disk whenever it restarts, so the default SQLite
    server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
    ```
 
-Already have records in `data/investment_history.csv` from an older version? Run the app locally once (it copies them into the database), or use **Portfolio Tracker → Import / export** to upload the file.
+Already have records in `data/investment_history.csv` from an older version? Run the app locally once (it copies them into the database), or use **My Gold → Import / export** to upload the file.
 
 ## Step 3: Mobile Access
 

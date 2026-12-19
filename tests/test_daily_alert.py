@@ -5,7 +5,8 @@ import daily_alert
 import data_fetcher
 from conftest import make_prices
 
-ALERT_ENV = ['ALERT_MONTHLY_BUDGET', 'ALERT_COMMODITY', 'ALERT_CHANNEL', 'ALERT_ANALYSIS_DAYS', 'ALERT_IMPORT_DUTY',
+ALERT_ENV = ['ALERT_MONTHLY_BUDGET', 'ALERT_COMMODITY', 'ALERT_CHANNEL', 'ALERT_FREQUENCY', 'ALERT_BUY_DAY',
+             'ALERT_IMPORT_DUTY',
              'ALERT_BROKERAGE', 'ALERT_OWNER', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'SMTP_HOST', 'SMTP_PORT',
              'SMTP_USER', 'SMTP_PASSWORD', 'ALERT_EMAIL_TO', 'ALERT_EMAIL_FROM', 'DATABASE_URL']
 
@@ -19,15 +20,25 @@ def offline(monkeypatch):
     monkeypatch.setattr(data_fetcher.CommodityDataFetcher, 'get_etf_data',
                         lambda self, c, days=None: make_prices('2023-01-01', '2024-12-13', base=95.0))
     monkeypatch.setattr(daily_alert, 'india_today', lambda: pd.Timestamp('2024-12-16'))  # a Monday
+    # A weekly plan on Mondays, so today is a purchase day
+    monkeypatch.setenv('ALERT_FREQUENCY', 'weekly')
+    monkeypatch.setenv('ALERT_BUY_DAY', '0')
 
 
 def test_dry_run_prints_without_sending(monkeypatch, capsys):
     monkeypatch.setattr(daily_alert.requests, 'post', lambda *a, **k: pytest.fail("must not send"))
     assert daily_alert.main(['--dry-run']) == 0
     out = capsys.readouterr().out
-    assert 'Gold · Mon 16 Dec 2024' in out
-    assert 'g at about' in out
-    assert 'assuming you followed every suggestion' in out
+    assert 'Gold plan · Mon 16 Dec 2024' in out
+    assert 'Purchase today' in out
+    assert 'assuming earlier planned purchases were made' in out
+    assert 'BUY' not in out  # no buy/sell calls, only the plan
+
+
+def test_physical_message_in_grams(monkeypatch, capsys):
+    monkeypatch.setenv('ALERT_CHANNEL', 'physical')
+    assert daily_alert.main(['--dry-run']) == 0
+    assert 'g at ₹' in capsys.readouterr().out
 
 
 def test_etf_message_names_whole_units(monkeypatch, capsys):
@@ -40,12 +51,21 @@ def test_no_destination_is_an_error():
     assert daily_alert.main([]) == 1
 
 
-def test_weekend_is_skipped(monkeypatch):
-    monkeypatch.setattr(daily_alert, 'india_today', lambda: pd.Timestamp('2024-12-14'))  # Saturday
+def test_nothing_sent_on_other_days(monkeypatch):
+    monkeypatch.setattr(daily_alert, 'india_today', lambda: pd.Timestamp('2024-12-17'))  # Tuesday
     monkeypatch.setenv('TELEGRAM_BOT_TOKEN', 't')
     monkeypatch.setenv('TELEGRAM_CHAT_ID', '1')
     monkeypatch.setattr(daily_alert.requests, 'post', lambda *a, **k: pytest.fail("must not send"))
     assert daily_alert.main([]) == 0
+
+
+def test_monthly_plan_waits_for_its_day(monkeypatch, capsys):
+    monkeypatch.setenv('ALERT_FREQUENCY', 'monthly')
+    monkeypatch.setenv('ALERT_BUY_DAY', '1')
+    assert daily_alert.main(['--dry-run']) == 0
+    assert capsys.readouterr().out == ''  # 16 Dec is not the purchase day
+    assert daily_alert.main(['--dry-run', '--force']) == 0
+    assert 'Purchase on Wed 01 Jan' in capsys.readouterr().out
 
 
 class FakeResponse:
@@ -65,7 +85,7 @@ def test_sends_by_telegram(monkeypatch):
     monkeypatch.setattr(daily_alert.requests, 'post', fake_post)
     assert daily_alert.main([]) == 0
     assert sent['chat_id'] == '42' and 'TOKEN123' in sent['url']
-    assert 'Price score' in sent['text']
+    assert 'Purchase today' in sent['text']
 
 
 def test_telegram_errors_never_show_the_token(monkeypatch, caplog):
@@ -110,7 +130,7 @@ def test_sends_by_email(monkeypatch):
     message = sent[-1]
     assert 'tls' in sent and ('login', 'me@example.com') in sent
     assert message['To'] == 'me@example.com, partner@example.com'
-    assert message['Subject'].startswith('Gold today: ₹')
+    assert message['Subject'].startswith('Gold purchase today: ₹')
 
 
 def test_recorded_spend_from_database(monkeypatch, tmp_path, capsys):
@@ -118,13 +138,13 @@ def test_recorded_spend_from_database(monkeypatch, tmp_path, capsys):
     from storage import PortfolioStore
     url = f"sqlite:///{tmp_path / 'p.db'}"
     InvestmentTracker(PortfolioStore(url), 'me@example.com').add_investment(
-        'gold', 7000.0, 4000.0, 40, date='2024-12-10')
+        'gold', 7000.0, 4000.0, date='2024-12-10')
     monkeypatch.setenv('DATABASE_URL', url)
     monkeypatch.setenv('ALERT_OWNER', 'me@example.com')
     assert daily_alert.main(['--dry-run']) == 0
     out = capsys.readouterr().out
-    assert '₹6,000.00 of ₹10,000.00' in out
-    assert 'from your recorded investments' in out
+    assert '₹6,000.00 of ₹10,000.00, 3 purchases left' in out  # Mondays 16, 23 and 30 Dec
+    assert 'from your recorded purchases' in out
 
 
 def test_bad_settings_stop_with_a_message(monkeypatch):

@@ -1,17 +1,18 @@
 """
-Buying channels - what you actually pay and get for gold and silver in India
+Routes for buying gold and silver in India - what you pay, what you get back
 
-Three ways to buy are modelled:
+* ETF on NSE (GOLDBEES / SILVERBEES): priced per unit by the market, so
+  import duty is already in the price. Whole units only; stamp duty and any
+  brokerage per order, plus the fund's yearly expense ratio.
+* Gold/silver mutual fund (fund of funds): holds ETFs; bought by amount at
+  the day's NAV, no demat account needed; yearly expenses only.
+* Digital metal in an app, coins and bars, and jewellery: priced from COMEX
+  per gram plus import duty (the Indian market price), then 3% GST, the
+  seller's premium or making charges on top. Selling back gets less than the
+  market price, and making charges are never returned.
 
-* ETF on NSE (GOLDBEES / SILVERBEES): priced in rupees per unit by the
-  market, so import duty is already in the price. Bought in whole units;
-  costs are stamp duty, brokerage per order and the fund's yearly expense ratio.
-* Digital metal in an app, and coins or bars: priced from COMEX in rupees per
-  gram plus import duty (the Indian market price), then 3% GST and the
-  seller's premium on top. Selling back gets less than the market price.
-
-The default rates live in ``config.CHANNEL_DEFAULTS``; they are rough and
-vary by seller, so the app lets you change them.
+Default rates are in ``config.CHANNEL_DEFAULTS``; they vary by seller, so
+the app lets you change them.
 """
 import math
 from dataclasses import dataclass
@@ -28,65 +29,68 @@ class Channel:
     label: str
     short: str
     unit: str  # 'gram' or 'unit'
-    whole_units: bool
+    whole_units: bool  # Only whole units can be bought
+    price_source: str  # 'etf' (NSE prices) or 'comex' (COMEX + import duty)
+    plannable: bool  # Offered as a way to run a regular plan
     note: str
 
 
 CHANNELS = {
-    'physical': Channel(
-        'physical', 'Coins or bars', 'Physical', 'gram', False,
-        "3% GST on every purchase plus a premium or making charge; selling back gets less than the "
-        "market price. You store it yourself."),
-    'digital': Channel(
-        'digital', 'Digital gold/silver (app)', 'Digital', 'gram', False,
-        "3% GST on every purchase plus the platform's spread. Not regulated by SEBI or RBI "
-        "(SEBI issued a caution on 8 Nov 2025), so there is no investor-protection scheme."),
     'etf': Channel(
-        'etf', 'ETF on NSE (GOLDBEES / SILVERBEES)', 'ETF', 'unit', True,
-        "Regulated by SEBI and held in your demat account. No GST; small stamp duty and any "
-        "brokerage per order, plus the fund's yearly expense ratio."),
+        'etf', 'ETF on NSE (GOLDBEES / SILVERBEES)', 'ETF', 'unit', True, 'etf', True,
+        "Regulated by SEBI and held in your demat account. No GST; 0.015% stamp duty and any brokerage per "
+        "order, plus the fund's yearly expense ratio. Long-term for tax after 12 months."),
+    'mutual_fund': Channel(
+        'mutual_fund', 'Gold/silver mutual fund (fund of funds)', 'Mutual fund', 'unit', False, 'etf', True,
+        "Regulated by SEBI; no demat account needed and SIPs from small amounts. No GST or brokerage. The "
+        "yearly cost is the fund's own expense plus that of the ETF it holds. Long-term for tax after 24 months."),
+    'digital': Channel(
+        'digital', 'Digital gold/silver (app)', 'Digital', 'gram', False, 'comex', True,
+        "3% GST on every purchase plus the platform's spread. Not regulated by SEBI or RBI (SEBI issued a "
+        "caution on 8 Nov 2025), so there is no investor-protection scheme."),
+    'physical': Channel(
+        'physical', 'Coins or bars', 'Coins/bars', 'gram', False, 'comex', True,
+        "3% GST on every purchase plus a premium; selling back gets less than the market price. You store "
+        "and insure it yourself."),
+    'jewellery': Channel(
+        'jewellery', 'Jewellery', 'Jewellery', 'gram', False, 'comex', False,
+        "3% GST on the metal plus making charges (with 5% GST on them). Making charges are lost when you "
+        "sell, so jewellery is the costliest way to hold gold as an investment."),
 }
+PLAN_CHANNELS = [key for key, ch in CHANNELS.items() if ch.plannable]
 
 
 @dataclass(frozen=True)
 class BuyingCosts:
-    """Costs of one channel, all rates as fractions (0.03 = 3%)."""
-    import_duty: float = 0.0  # Added to COMEX prices (physical, digital)
-    gst: float = 0.0  # On each purchase (physical, digital)
-    buy_premium: float = 0.0  # Seller's price above market (physical, digital)
-    sell_discount: float = 0.0  # Buy-back price below market (physical, digital)
+    """Costs of one route, all rates as fractions (0.03 = 3%)."""
+    import_duty: float = 0.0  # Added to COMEX prices
+    gst: float = 0.0  # On the metal value of each purchase
+    buy_premium: float = 0.0  # Seller's price above market
+    making_charge: float = 0.0  # Jewellery making charge, as a share of the metal value
+    making_gst: float = 0.0  # GST on the making charge
+    sell_discount: float = 0.0  # Buy-back price below market
     brokerage_per_order: float = 0.0  # Rupees per order (ETF)
     stamp_duty: float = 0.0  # On each purchase (ETF)
-    expense_ratio: float = 0.0  # Per year (ETF)
+    expense_ratio: float = 0.0  # Per year (ETF, mutual fund)
 
 
 def default_costs(channel_key, commodity):
-    """Default costs for a channel and metal, from config."""
+    """Default costs for a route and metal, from config."""
     defaults = config.CHANNEL_DEFAULTS[channel_key]
-    if channel_key == 'etf':
-        return BuyingCosts(
-            brokerage_per_order=defaults['brokerage_per_order'],
-            stamp_duty=defaults['stamp_duty'],
-            expense_ratio=defaults['expense_ratio'],
-        )
-    return BuyingCosts(
-        import_duty=config.IMPORT_DUTY[commodity],
-        gst=config.GST_RATE,
-        buy_premium=defaults['buy_premium'],
-        sell_discount=defaults['sell_discount'],
-    )
+    if CHANNELS[channel_key].price_source == 'etf':
+        return BuyingCosts(**defaults)
+    return BuyingCosts(import_duty=config.IMPORT_DUTY[commodity], gst=config.GST_RATE, **defaults)
 
 
 def market_prices(df, channel_key, costs):
     """
-    Indian market prices for a channel.
+    Indian market prices for a route: NSE prices pass through unchanged;
+    COMEX prices in INR per gram get import duty added.
 
-    ETF prices pass through unchanged. COMEX prices in INR per gram get
-    import duty added. The same duty is applied to every past day, so older
-    prices are approximate when the duty was different; the price score and
-    the backtest comparison do not depend on it.
+    The same duty is applied to every past day, so older prices are
+    approximate when the duty was different.
     """
-    if channel_key == 'etf' or df.empty:
+    if CHANNELS[channel_key].price_source == 'etf' or df.empty:
         return df
     out = df.copy()
     for col in PRICE_COLUMNS:
@@ -99,12 +103,16 @@ def buy_price(market_price, channel_key, costs):
     """Price per gram or unit including per-purchase costs (not brokerage)."""
     if channel_key == 'etf':
         return market_price * (1 + costs.stamp_duty)
-    return market_price * (1 + costs.buy_premium) * (1 + costs.gst)
+    if channel_key == 'mutual_fund':
+        return market_price
+    metal = market_price * (1 + costs.buy_premium) * (1 + costs.gst)
+    making = market_price * costs.making_charge * (1 + costs.making_gst)
+    return metal + making
 
 
 def sell_price(market_price, channel_key, costs):
     """What one gram or unit fetches if sold today."""
-    if channel_key == 'etf':
+    if CHANNELS[channel_key].price_source == 'etf':
         return market_price
     return market_price * (1 - costs.sell_discount)
 
@@ -113,9 +121,10 @@ def purchase(amount, market_price, channel_key, costs):
     """
     What ``amount`` rupees buys today.
 
-    ETFs are bought in whole units, so part of the amount may be left over
-    (it stays in the month's budget). Brokerage is charged only if at least
-    one unit is bought.
+    ETFs are bought in whole units, so part of the amount may be left over.
+    Brokerage is charged only if at least one unit is bought. For mutual
+    funds the quantity is only indicative: units are allotted at the fund's
+    own NAV.
 
     Returns:
         Dictionary with quantity (grams or units), spend (rupees paid),
@@ -142,38 +151,39 @@ def purchase(amount, market_price, channel_key, costs):
     }
 
 
-def cost_comparison(monthly_amount, years, costs_by_channel, orders_per_month=None):
+def route_costs(channel_key, costs, monthly_amount, orders_per_month):
     """
-    Rough cost of buying through each channel every month for ``years``
-    and then selling everything.
+    Entry, yearly and exit costs of a route as fractions.
 
-    Money paid in each month is held for ``years / 2`` on average, so
-    yearly costs (the ETF expense ratio) are applied for that long.
+    Entry is the share of money paid that does not become metal at market
+    value; exit is the share of market value lost when selling.
+    """
+    if channel_key == 'etf':
+        entry = costs.stamp_duty + costs.brokerage_per_order * orders_per_month / monthly_amount
+        return min(entry, 1.0), costs.expense_ratio, 0.0
+    if channel_key == 'mutual_fund':
+        return 0.0, costs.expense_ratio, 0.0
+    paid_per_rupee_of_metal = ((1 + costs.buy_premium) * (1 + costs.gst)
+                               + costs.making_charge * (1 + costs.making_gst))
+    return 1 - 1 / paid_per_rupee_of_metal, 0.0, costs.sell_discount
 
-    Args:
-        monthly_amount: Rupees invested per month
-        years: Years of investing before selling
-        costs_by_channel: Dictionary of channel key -> BuyingCosts
-        orders_per_month: Purchases per month (default: one per trading day)
+
+def cost_comparison(monthly_amount, years, costs_by_channel, orders_per_month=1):
+    """
+    Rough cost of buying through each route every month for ``years`` and
+    then selling everything (tax on gains is not included).
+
+    Money paid in each month is held for ``years / 2`` on average, so yearly
+    costs (expense ratios) are applied for that long.
 
     Returns:
-        DataFrame indexed by channel with entry, yearly and exit cost (%),
+        DataFrame indexed by route with entry, yearly and exit cost (%),
         total cost (%) and total cost in rupees, cheapest first
     """
-    if orders_per_month is None:
-        orders_per_month = config.TRADING_DAYS_PER_MONTH
     contributed = monthly_amount * 12 * years
     rows = []
     for key, costs in costs_by_channel.items():
-        if key == 'etf':
-            entry = costs.stamp_duty + costs.brokerage_per_order * orders_per_month / monthly_amount
-            yearly = costs.expense_ratio
-            exit_cost = 0.0
-        else:
-            entry = 1 - 1 / ((1 + costs.buy_premium) * (1 + costs.gst))
-            yearly = 0.0
-            exit_cost = costs.sell_discount
-        entry = min(entry, 1.0)
+        entry, yearly, exit_cost = route_costs(key, costs, monthly_amount, orders_per_month)
         kept = (1 - entry) * (1 - yearly) ** (years / 2) * (1 - exit_cost)
         rows.append({
             'channel': key,

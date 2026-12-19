@@ -1,11 +1,14 @@
 """
-AI Analysis Engine - Analyzes price trends and generates investment signals
+Price analysis - the price score (context only) and a check of a simple price forecast
+
+The price score says where today's price sits compared with recent prices.
+It does not predict where prices go next: tested on 10-15 years of real
+prices, investing more on low-score days made no reliable difference.
 """
 import logging
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestRegressor
 
 import config
 
@@ -13,7 +16,6 @@ logger = logging.getLogger(__name__)
 
 INDICATOR_COLUMNS = ('MA_Short', 'MA_Long', 'RSI', 'BB_Lower', 'BB_Upper')
 FORECAST_MIN_HISTORY = 60  # Closing prices needed before the forecast runs
-FORECAST_BAND_Z = 1.96  # Width of the forecast band: about 95% if daily returns were normal
 
 
 def _percentile_of_last(window):
@@ -66,8 +68,21 @@ def forecast_path(close, steps):
     return predicted, sigma
 
 
+def price_level(score):
+    """Plain description of a price score. Describes the past, predicts nothing."""
+    if score < 30:
+        return "low"
+    if score < 45:
+        return "a little below average"
+    if score < 55:
+        return "about average"
+    if score < 70:
+        return "a little above average"
+    return "high"
+
+
 class AIAnalysisEngine:
-    """AI-powered analysis for commodity price trends and investment signals"""
+    """Price score and forecast check"""
 
     def calculate_technical_indicators(self, df):
         """
@@ -182,75 +197,11 @@ class AIAnalysisEngine:
 
     def calculate_price_score(self, df, lookback_days=None):
         """
-        Price score for the latest day.
-        Score: 0-100, where 0 = very low price (BUY MORE), 100 = very high price (BUY LESS)
+        Price score for the latest day: 0 = low compared with recent prices,
+        100 = high compared with recent prices.
         """
         scores = self.price_score_series(df, lookback_days)
         return float(scores.iloc[-1]) if len(scores) else 50.0
-
-    def predict_trend(self, df, days_ahead=5):
-        """
-        Experimental: guess the price direction over the next ``days_ahead``
-        trading days with a small random forest on recent returns and volatility.
-
-        Returns:
-            'up', 'down' or 'neutral'
-        """
-        if len(df) < 30:
-            return 'neutral'
-
-        try:
-            close = df['Close'].astype(float)
-            features = pd.DataFrame({'Returns': close.pct_change()}, index=df.index)
-            features['Volatility'] = features['Returns'].rolling(window=10).std()
-            features['Target'] = close.shift(-days_ahead) / close - 1
-            features = features.dropna(subset=['Returns', 'Volatility'])
-
-            # Train on days whose outcome is known, predict from the latest day.
-            train = features.dropna(subset=['Target'])
-            if len(train) < 20:
-                return 'neutral'
-
-            model = RandomForestRegressor(n_estimators=50, max_depth=5, random_state=42)
-            model.fit(train[['Returns', 'Volatility']].to_numpy(), train['Target'].to_numpy())
-            prediction = model.predict(features[['Returns', 'Volatility']].iloc[[-1]].to_numpy())[0]
-
-            if prediction > 0.02:
-                return 'up'
-            if prediction < -0.02:
-                return 'down'
-            return 'neutral'
-        except Exception as e:
-            logger.warning("Trend prediction error: %s", e)
-            return 'neutral'
-
-    def predict_future_prices(self, df, days_ahead=22):
-        """
-        Forecast the next ``days_ahead`` trading days (weekdays after the last price).
-
-        Returns:
-            List of dictionaries with date, predicted_price, uncertainty (one
-            standard deviation), price_lower and price_upper (a band of about
-            95%), or None if there is too little history
-        """
-        result = forecast_path(df['Close'], days_ahead)
-        if result is None:
-            return None
-        predicted, sigma = result
-
-        last_date = pd.Timestamp(df.index[-1]).normalize()
-        dates = pd.bdate_range(last_date + pd.Timedelta(days=1), periods=days_ahead)
-
-        return [
-            {
-                'date': date.date(),
-                'predicted_price': float(price),
-                'uncertainty': float(s),
-                'price_lower': float(price - FORECAST_BAND_Z * s),
-                'price_upper': float(price + FORECAST_BAND_Z * s),
-            }
-            for date, price, s in zip(dates, predicted, sigma)
-        ]
 
     def evaluate_forecast(self, df, horizon=22, step=5, max_origins=100):
         """
@@ -306,7 +257,7 @@ class AIAnalysisEngine:
 
     def generate_investment_signal(self, df, analysis_days=None):
         """
-        Generate investment signal with detailed metrics
+        Price context for the latest day
 
         Args:
             df: DataFrame with price history. Pass more history than
@@ -314,7 +265,7 @@ class AIAnalysisEngine:
             analysis_days: Window for the price percentile and price statistics
 
         Returns:
-            Dictionary with investment signal and metrics
+            Dictionary with the price score, its parts and price statistics
         """
         if analysis_days is None:
             analysis_days = config.PRICE_PERCENTILE_WINDOW
@@ -330,14 +281,13 @@ class AIAnalysisEngine:
         signal = {
             'current_price': current_price,
             'price_date': pd.Timestamp(df.index[-1]),
-            'price_score': price_score,  # 0-100 (0=very low, 100=very high)
+            'price_score': price_score,  # 0-100 (0 = low, 100 = high, compared with recent prices)
             'score_components': {
                 'percentile': float(latest['percentile']),
                 'moving_average': float(latest['moving_average']),
                 'rsi': float(latest['rsi']),
                 'bollinger': float(latest['bollinger']),
             },
-            'trend': self.predict_trend(df),
             'rsi': df_analyzed['RSI'].iloc[-1],
             'volatility': df_analyzed['Volatility'].iloc[-1],
             'ma_short': df_analyzed['MA_Short'].iloc[-1],
@@ -346,18 +296,8 @@ class AIAnalysisEngine:
             'min_price': recent_prices.min(),
             'max_price': recent_prices.max(),
             'mean_price': recent_prices.mean(),
+            'price_level': price_level(price_score),
         }
-
-        if price_score < 30:
-            signal['recommendation'] = 'STRONG BUY - Price is LOW'
-        elif price_score < 45:
-            signal['recommendation'] = 'BUY - Price is below average'
-        elif price_score < 55:
-            signal['recommendation'] = 'HOLD - Price is neutral'
-        elif price_score < 70:
-            signal['recommendation'] = 'REDUCE - Price is above average'
-        else:
-            signal['recommendation'] = 'MINIMAL - Price is HIGH'
 
         return signal
 
@@ -367,15 +307,11 @@ if __name__ == "__main__":
 
     fetcher = CommodityDataFetcher()
     engine = AIAnalysisEngine()
-
     for name in ('gold', 'silver'):
         df = fetcher.get_commodity_data(name, days=config.ANALYSIS_HISTORY_DAYS)
         if df.empty:
             print(f"No {name} data")
             continue
         sig = engine.generate_investment_signal(df, analysis_days=config.DEFAULT_ANALYSIS_DAYS)
-        print(f"\n{name.title()} Analysis:")
-        print(f"  Current Price: ₹{sig['current_price']:.2f}/g")
-        print(f"  Price Score: {sig['price_score']:.1f}/100")
-        print(f"  Trend (experimental): {sig['trend']}")
-        print(f"  Recommendation: {sig['recommendation']}")
+        print(f"{name.title()}: ₹{sig['current_price']:.2f}/g before duty, score {sig['price_score']:.1f} "
+              f"({sig['price_level']} for the last {sig['analysis_days']} trading days)")

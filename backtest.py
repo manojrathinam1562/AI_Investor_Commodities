@@ -1,21 +1,22 @@
 """
-Backtest - replays the investment rules month by month over past prices
+Backtest - does timing purchases within the month help?
 
-Three ways of investing the same monthly budget are compared:
+Ways of investing the same monthly budget, replayed over past prices:
 
-* Fixed SIP: the same amount on every trading day of the month.
-* Smart: the daily rule in ``SmartAllocator`` (more when cheap, less when
-  expensive); whatever is left is invested on the month's last trading day.
-* Smart + cash reserve: the same rule, but money left at month end is carried
-  into the next month (up to ``config.CARRY_OVER_MAX_MONTHS`` of budget;
-  anything above that is invested on the last day).
+* Daily SIP: the same amount on every trading day of the month.
+* Once a month: the whole budget on the month's first trading day.
+* Smart: the price-score rule in ``SmartAllocator`` (more when the score is
+  low, less when high); whatever is left goes in on the last trading day.
+
+For scale, two impossible references are reported per month: all money on
+the month's cheapest day (perfect foresight) and on its dearest day.
 
 Assumptions, kept deliberately simple:
 
-* The decision for a day uses the price score from the previous day's close,
-  and the purchase happens at that day's close. No future price is used.
-* The number of trading days in each month is known at the start of the
-  month (exchange holiday calendars are published in advance).
+* The Smart decision for a day uses the price score from the previous day's
+  close, and every purchase happens at the day's close. No future price is
+  used, except in the perfect-foresight reference.
+* The number of trading days in each month is known at its start.
 * No taxes, duties, spreads or brokerage; fractional grams can be bought.
 * Only whole calendar months are used; a partly covered first or last month
   (such as the current month) is left out.
@@ -23,13 +24,12 @@ Assumptions, kept deliberately simple:
 import numpy as np
 import pandas as pd
 
-import config
 from smart_allocator import SmartAllocator
 
-FIXED = 'Fixed SIP'
+FIXED = 'Daily SIP'
+MONTH_START = 'Once a month'
 SMART = 'Smart'
-RESERVE = 'Smart + cash reserve'
-STRATEGIES = (FIXED, SMART, RESERVE)
+STRATEGIES = (FIXED, MONTH_START, SMART)
 
 # A month counts as fully covered if the data starts and ends within this many
 # calendar days of its first and last weekday (allows for holidays).
@@ -38,15 +38,7 @@ MONTH_EDGE_TOLERANCE_DAYS = 4
 
 def rule_amounts(multipliers, budget, invest_rest_on_last_day=True):
     """
-    Apply the daily rule to one month.
-
-    Same rule as ``SmartAllocator.todays_amount``, written as a tight loop
-    because the backtest runs it many thousands of times.
-
-    Args:
-        multipliers: Multiplier for each trading day of the month, in order
-        budget: Money available for the month
-        invest_rest_on_last_day: Invest everything left on the last day
+    Apply the Smart rule to one month (same rule as ``SmartAllocator.todays_amount``).
 
     Returns:
         (amount invested each day as a numpy array, money left at month end)
@@ -83,35 +75,30 @@ def complete_months(index):
     return months
 
 
-def run_backtest(prices, scores, monthly_budget, start=None, allocator=None,
-                 carry_over_max_months=None):
+def run_backtest(prices, scores, monthly_budget, start=None, allocator=None):
     """
-    Replay the three strategies over past prices.
+    Replay the strategies over past prices.
 
     Args:
-        prices: Series of closing prices (INR per gram) indexed by date
+        prices: Series of closing prices indexed by date
         scores: Series of price scores (0-100) on the same dates, where each
             score uses only prices up to its own date
-        monthly_budget: Amount invested per month (INR)
+        monthly_budget: Amount invested per month
         start: Only months starting on or after this date are used
         allocator: SmartAllocator to use (default: one with config settings)
-        carry_over_max_months: Cash reserve cap in months of budget
-            (default from config)
 
     Returns:
-        Dictionary with summary (DataFrame, one row per strategy), months
-        (DataFrame, one row per month), ledger (DataFrame, one row per day),
-        and headline numbers. The monthly edge comes with a 95% range: if the
-        range includes 0, the difference from Fixed SIP could be luck.
-        None if no complete month is available.
+        Dictionary with summary (one row per strategy), months (one row per
+        month), ledger (one row per day) and headline numbers, including a
+        95% range for the average monthly difference of Smart and Once a
+        month against Daily SIP (if it includes 0, the difference could be
+        luck). None if no complete month is available.
     """
     if allocator is None:
         allocator = SmartAllocator(monthly_budget)
-    if carry_over_max_months is None:
-        carry_over_max_months = config.CARRY_OVER_MAX_MONTHS
 
     frame = pd.DataFrame({'price': prices.astype(float)})
-    # Decide today from yesterday's close; the first day has no score yet.
+    # Smart decides today from yesterday's close; the first day has no score yet.
     frame['score'] = scores.reindex(frame.index).shift(1).fillna(50.0)
     frame = frame.dropna(subset=['price'])
     frame = frame[frame['price'] > 0]
@@ -126,64 +113,51 @@ def run_backtest(prices, scores, monthly_budget, start=None, allocator=None,
     frame['multiplier'] = [allocator.multiplier(s) for s in frame['score']]
 
     budget = float(monthly_budget)
-    cap = carry_over_max_months * budget
     ledger_parts, month_rows = [], []
-    cash = 0.0
-
     for period, month in frame.groupby('month', sort=True):
         price = month['price'].to_numpy()
-        mult = month['multiplier'].to_numpy()
         n = len(price)
-
-        fixed = np.full(n, budget / n)
-        smart, _ = rule_amounts(mult, budget)
-        reserve, left = rule_amounts(mult, budget + cash, invest_rest_on_last_day=False)
-        excess = max(0.0, left - cap)
-        reserve[-1] += excess
-        cash = left - excess
-
+        amounts = {
+            FIXED: np.full(n, budget / n),
+            MONTH_START: np.concatenate([[budget], np.zeros(n - 1)]),
+            SMART: rule_amounts(month['multiplier'].to_numpy(), budget)[0],
+        }
         part = month[['price', 'score', 'multiplier']].copy()
-        part[FIXED] = fixed
-        part[SMART] = smart
-        part[RESERVE] = reserve
+        for name, values in amounts.items():
+            part[name] = values
         ledger_parts.append(part)
 
-        row = {'month': str(period), 'trading_days': n, 'reserve_cash_after': cash}
-        for name, amounts in ((FIXED, fixed), (SMART, smart), (RESERVE, reserve)):
-            grams = (amounts / price).sum()
-            row[f'{name} avg cost'] = amounts.sum() / grams if grams > 0 else np.nan
-            row[f'{name} invested'] = amounts.sum()
-        row['Smart last-day share'] = smart[-1] / budget
+        row = {'month': str(period), 'trading_days': n}
+        for name, values in amounts.items():
+            row[f'{name} avg cost'] = values.sum() / (values / price).sum()
+        row['Cheapest day'] = price.min()
+        row['Dearest day'] = price.max()
         month_rows.append(row)
 
     ledger = pd.concat(ledger_parts)
     month_table = pd.DataFrame(month_rows).set_index('month')
     fixed_cost = month_table[f'{FIXED} avg cost']
-    month_table['Smart edge %'] = (fixed_cost - month_table[f'{SMART} avg cost']) / fixed_cost * 100
-    month_table['Reserve edge %'] = (fixed_cost - month_table[f'{RESERVE} avg cost']) / fixed_cost * 100
+    for name in (MONTH_START, SMART):
+        month_table[f'{name} edge %'] = (fixed_cost - month_table[f'{name} avg cost']) / fixed_cost * 100
+    month_table['Perfect foresight edge %'] = (fixed_cost - month_table['Cheapest day']) / fixed_cost * 100
+    month_table['Worst timing edge %'] = (fixed_cost - month_table['Dearest day']) / fixed_cost * 100
 
     last_price = float(ledger['price'].iloc[-1])
     contributed = budget * len(month_table)
     summary_rows = []
     for name in STRATEGIES:
-        invested = ledger[name].sum()
         grams = (ledger[name] / ledger['price']).sum()
-        cash_left = cash if name == RESERVE else 0.0
-        final_value = grams * last_price + cash_left
         summary_rows.append({
             'strategy': name,
-            'invested': invested,
+            'invested': ledger[name].sum(),
             'grams': grams,
-            'avg_cost': invested / grams if grams > 0 else np.nan,
-            'cash_left': cash_left,
-            'final_value': final_value,
-            'return_pct': (final_value / contributed - 1) * 100,
+            'avg_cost': ledger[name].sum() / grams,
+            'final_value': grams * last_price,
+            'return_pct': (grams * last_price / contributed - 1) * 100,
         })
     summary = pd.DataFrame(summary_rows).set_index('strategy')
-    fixed_avg = summary.loc[FIXED, 'avg_cost']
-    fixed_final = summary.loc[FIXED, 'final_value']
-    summary['avg_cost_edge_pct'] = (fixed_avg - summary['avg_cost']) / fixed_avg * 100
-    summary['final_value_edge_pct'] = (summary['final_value'] - fixed_final) / fixed_final * 100
+    summary['avg_cost_edge_pct'] = (summary.loc[FIXED, 'avg_cost'] - summary['avg_cost']) \
+        / summary.loc[FIXED, 'avg_cost'] * 100
 
     result = {
         'summary': summary,
@@ -195,16 +169,13 @@ def run_backtest(prices, scores, monthly_budget, start=None, allocator=None,
         'contributed': contributed,
         'last_price': last_price,
         'smart_edge_pct': float(summary.loc[SMART, 'avg_cost_edge_pct']),
-        'reserve_edge_pct': float(summary.loc[RESERVE, 'avg_cost_edge_pct']),
-        'reserve_value_edge_pct': float(summary.loc[RESERVE, 'final_value_edge_pct']),
-        'smart_win_rate_pct': float((month_table['Smart edge %'] > 0).mean() * 100),
-        'smart_best_month_pct': float(month_table['Smart edge %'].max()),
-        'smart_worst_month_pct': float(month_table['Smart edge %'].min()),
-        'avg_last_day_share_pct': float(month_table['Smart last-day share'].mean() * 100),
-        'max_reserve_cash': float(month_table['reserve_cash_after'].max()),
+        'month_start_edge_pct': float(summary.loc[MONTH_START, 'avg_cost_edge_pct']),
+        'smart_win_rate_pct': float((month_table[f'{SMART} edge %'] > 0).mean() * 100),
+        'perfect_foresight_pct': float(month_table['Perfect foresight edge %'].mean()),
+        'worst_timing_pct': float(month_table['Worst timing edge %'].mean()),
     }
-    result.update(_edge_range(month_table['Smart edge %'], 'smart'))
-    result.update(_edge_range(month_table['Reserve edge %'], 'reserve'))
+    result.update(_edge_range(month_table[f'{SMART} edge %'], 'smart'))
+    result.update(_edge_range(month_table[f'{MONTH_START} edge %'], 'month_start'))
     return result
 
 
@@ -218,4 +189,3 @@ def _edge_range(edges, prefix):
         f'{prefix}_monthly_edge_low_pct': mean - half_width,
         f'{prefix}_monthly_edge_high_pct': mean + half_width,
     }
-

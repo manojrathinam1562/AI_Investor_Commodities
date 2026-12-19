@@ -24,8 +24,8 @@ class InvestmentTracker:
     def _reload(self):
         self.history = self.store.load(self.owner)
 
-    def add_investment(self, commodity, price, amount_invested, price_score, strategy='smart',
-                       channel=DEFAULT_CHANNEL, units=None, date=None):
+    def add_investment(self, commodity, price, amount_invested, price_score=None, strategy='plan',
+                       channel=DEFAULT_CHANNEL, units=None, date=None, purity=1.0):
         """
         Record a new investment
 
@@ -38,6 +38,7 @@ class InvestmentTracker:
             channel: How it was bought: 'physical', 'digital' or 'etf'
             units: Grams or units bought (default: amount_invested / price)
             date: When it was bought (default: now)
+            purity: Share of pure metal, e.g. 22/24 for 22K jewellery (default: pure)
         """
         if units is None:
             units = amount_invested / price if price > 0 else 0
@@ -48,6 +49,7 @@ class InvestmentTracker:
             'price': price,
             'amount_invested': amount_invested,
             'units_bought': units,
+            'purity': purity,
             'price_score': price_score,
             'strategy': strategy,
         })
@@ -78,30 +80,57 @@ class InvestmentTracker:
         """This owner's records as CSV text."""
         return self.history.drop(columns=['id']).to_csv(index=False)
 
-    def get_holdings(self, value_per_unit):
+    def lots(self, value_lots):
+        """
+        Every purchase with what it would fetch if sold today.
+
+        Args:
+            value_lots: Function (records, commodity, channel) -> Series of
+                rupee values for those records (same index), or None if unknown
+
+        Returns:
+            DataFrame with id, date, commodity, channel, quantity, purity,
+            cost (rupees paid) and value (NaN when unknown)
+        """
+        columns = ['id', 'date', 'commodity', 'channel', 'quantity', 'purity', 'cost', 'value']
+        if self.history.empty:
+            return pd.DataFrame(columns=columns)
+        parts = []
+        for (commodity, channel), group in self.history.groupby(['commodity', 'channel'], sort=True):
+            values = value_lots(group, commodity, channel)
+            parts.append(pd.DataFrame({
+                'id': group['id'],
+                'date': group['date'],
+                'commodity': commodity,
+                'channel': channel,
+                'quantity': group['units_bought'],
+                'purity': group['purity'],
+                'cost': group['amount_invested'],
+                'value': values if values is not None else float('nan'),
+            }))
+        return pd.concat(parts)[columns]
+
+    def get_holdings(self, value_lots):
         """
         Holdings grouped by metal and channel, valued at what they would fetch today.
 
         Args:
-            value_per_unit: Function (commodity, channel) -> rupees one gram or
-                unit would fetch if sold today, or None if unknown
+            value_lots: See ``lots``
 
         Returns:
             DataFrame with commodity, channel, investments, invested, quantity,
-            average_price, value, profit_loss and roi_percent (value and the
-            numbers derived from it are NaN when the price is unknown)
+            average_price, value, profit_loss and roi_percent
         """
         columns = ['commodity', 'channel', 'investments', 'invested', 'quantity',
                    'average_price', 'value', 'profit_loss', 'roi_percent']
-        if self.history.empty:
+        lots = self.lots(value_lots)
+        if lots.empty:
             return pd.DataFrame(columns=columns)
-
         rows = []
-        for (commodity, channel), group in self.history.groupby(['commodity', 'channel'], sort=True):
-            invested = group['amount_invested'].sum()
-            quantity = group['units_bought'].sum()
-            unit_value = value_per_unit(commodity, channel)
-            value = quantity * unit_value if unit_value is not None else float('nan')
+        for (commodity, channel), group in lots.groupby(['commodity', 'channel'], sort=True):
+            invested = group['cost'].sum()
+            quantity = group['quantity'].sum()
+            value = group['value'].sum(min_count=len(group))
             rows.append({
                 'commodity': commodity,
                 'channel': channel,

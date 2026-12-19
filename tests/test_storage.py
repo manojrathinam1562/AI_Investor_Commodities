@@ -75,3 +75,20 @@ def test_database_url_choice(monkeypatch):
     assert database_url('postgresql://h/db') == 'postgresql+psycopg://h/db'
     assert 'secret' not in describe_url(database_url())
     assert database_url('sqlite:///x.db') == 'sqlite:///x.db'
+
+
+def test_old_database_gets_the_purity_column(tmp_path):
+    from sqlalchemy import create_engine, text
+    url = f"sqlite:///{tmp_path / 'old.db'}"
+    with create_engine(url).begin() as conn:
+        conn.execute(text("CREATE TABLE investments (id INTEGER PRIMARY KEY, owner VARCHAR, date DATETIME, "
+                          "commodity VARCHAR, channel VARCHAR, price FLOAT, amount_invested FLOAT, "
+                          "units_bought FLOAT, price_score FLOAT, strategy VARCHAR)"))
+        conn.execute(text("INSERT INTO investments (owner, date, commodity, channel, price, amount_invested, "
+                          "units_bought, price_score, strategy) VALUES ('local', '2026-01-05 00:00:00', 'gold', "
+                          "'etf', 100, 500, 5, 40, 'smart')"))
+    store = PortfolioStore(url)
+    loaded = store.load('local')
+    assert loaded['purity'].tolist() == [1.0]
+    store.add('local', _record(250, purity=22 / 24))
+    assert store.load('local')['purity'].tolist() == pytest.approx([1.0, 22 / 24])
