@@ -84,7 +84,8 @@ class SmartAllocator:
         base = remaining_budget / max(remaining_days, 1)
         return float(min(base * self.multiplier(price_score), remaining_budget))
 
-    def plan_month(self, price_scores, budget=None, prices=None, dates=None, invest_rest_on_last_day=True):
+    def plan_month(self, price_scores, budget=None, prices=None, dates=None, invest_rest_on_last_day=True,
+                   buy=None):
         """
         Apply the daily rule over a sequence of days.
 
@@ -94,10 +95,14 @@ class SmartAllocator:
             prices: Optional price per day, to work out grams bought
             dates: Optional date per day
             invest_rest_on_last_day: See ``todays_amount``
+            buy: Optional function (amount, price) -> (quantity, rupees spent),
+                for purchases that cannot use the exact amount (whole ETF
+                units). Unspent money stays in the budget for later days.
 
         Returns:
             DataFrame with date, price, price_score, multiplier,
-            daily_investment, units_to_buy, cumulative_investment and
+            target_amount (what the rule asked for), daily_investment (what
+            was spent), units_to_buy, cumulative_investment and
             remaining_budget per day
         """
         if budget is None:
@@ -111,20 +116,25 @@ class SmartAllocator:
         remaining = float(budget)
         for i, score in enumerate(scores):
             amount = self.todays_amount(score, remaining, n - i, invest_rest_on_last_day)
-            remaining -= amount
             price = prices[i]
+            if buy is not None and price:
+                quantity, spent = buy(amount, price)
+            else:
+                quantity, spent = (amount / price if price else 0.0), amount
+            remaining -= spent
             rows.append({
                 'date': dates[i],
                 'price': price,
                 'price_score': score,
                 'multiplier': self.multiplier(score),
-                'daily_investment': amount,
-                'units_to_buy': amount / price if price else 0.0,
+                'target_amount': amount,
+                'daily_investment': spent,
+                'units_to_buy': quantity,
                 'remaining_budget': remaining,
             })
 
         df = pd.DataFrame(rows, columns=[
-            'date', 'price', 'price_score', 'multiplier',
+            'date', 'price', 'price_score', 'multiplier', 'target_amount',
             'daily_investment', 'units_to_buy', 'remaining_budget',
         ])
         df['cumulative_investment'] = df['daily_investment'].cumsum()

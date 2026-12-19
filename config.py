@@ -3,69 +3,52 @@ Configuration file for AI Investment Tool - Indian Edition
 """
 
 # ============================================================================
-# INDIAN COMMODITY EXCHANGE OPTIONS
+# PRICE SOURCES
 # ============================================================================
-# 
-# OPTION 1: Indian ETFs (NSE/BSE) - RECOMMENDED ✅
-# These trade in INR directly on Indian stock exchanges
-# Better for Indian investors - reflects actual Indian market prices
+# Yahoo Finance has no MCX prices, so the app uses two sources:
 #
-GOLD_INDIA_ETF = "GOLDBEES.NS"    # Nippon India Gold ETF (NSE)
-SILVER_INDIA_ETF = "SILVERBEES.NS" # Nippon India Silver ETF (NSE) - if available
-GOLD_INDIA_ETF_ALT = "GOLDSHARE.NS" # HDFC Gold ETF alternative
-
+# 1. COMEX futures converted to INR per gram (each day at that day's USD/INR
+#    rate). Import duty, GST and dealer premiums are added per buying channel
+#    (see channels.py) to get what you pay for physical or digital metal.
+# 2. The Nippon India ETFs on NSE, in INR per unit. Their prices already
+#    reflect the Indian market, including import duty changes.
 #
-# OPTION 2: International (Current Setup) - WITH LIMITATIONS ⚠️
-# Uses COMEX prices converted to INR
-# May have 5-10% deviation from actual Indian prices due to:
-# - Import duties (10% gold, 15% silver)
-# - GST (3% on physical gold)
-# - Local demand-supply premium
-# - Currency conversion timing lag
-#
-GOLD_SYMBOL_INTL = "GC=F"   # COMEX Gold Futures (USD/oz)
-SILVER_SYMBOL_INTL = "SI=F"  # COMEX Silver Futures (USD/oz)
-GOLD_ETF_INTL = "GLD"        # SPDR Gold Shares
-SILVER_ETF_INTL = "SLV"      # iShares Silver Trust
+GOLD_SYMBOL = "GC=F"    # COMEX Gold Futures (USD/oz)
+SILVER_SYMBOL = "SI=F"  # COMEX Silver Futures (USD/oz)
+ETF_SYMBOLS = {
+    'gold': "GOLDBEES.NS",    # Nippon India ETF Gold BeES (about 0.01 g of gold per unit)
+    'silver': "SILVERBEES.NS",  # Nippon India Silver ETF (listed Feb 2022)
+}
 
 # ============================================================================
-# ACTIVE CONFIGURATION - Choose your data source
+# BUYING COSTS (defaults; all can be changed in the app's sidebar)
 # ============================================================================
-#
-# For PHYSICAL GOLD investment (bars/coins): Use international COMEX prices
-# For Gold ETF investment: Use Indian GOLDBEES
-#
-USE_INDIAN_EXCHANGE = False  # ✅ Use COMEX for physical gold prices
+# Import duty on gold and silver bullion: raised from 6% to about 15% on
+# 13 May 2026 (it was cut from 15% to 6% in July 2024). It changes often,
+# so check the current rate. Applied to COMEX-based prices for physical and
+# digital metal; ETF prices already include it.
+IMPORT_DUTY = {'gold': 0.15, 'silver': 0.15}
+GST_RATE = 0.03  # GST on gold and silver (unchanged by the Sept 2025 GST reform)
 
-# ============================================================================
-# ETF UNIT SCALING FACTORS (Only used if USE_INDIAN_EXCHANGE = True)
-# ============================================================================
-# GOLDBEES: 1 unit = 0.01 grams (1 centigram) of gold
-# To show per-gram prices, we multiply by 100
-# To show actual grams owned, we divide units by 100
-#
-GOLDBEES_GRAMS_PER_UNIT = 0.01  # 1 unit = 0.01 grams
-SILVERBEES_GRAMS_PER_UNIT = 1.0  # 1 unit = 1 gram (approximate)
-
-if USE_INDIAN_EXCHANGE:
-    # Use Indian ETF prices (already in INR) - FOR ETF INVESTMENT ONLY
-    GOLD_SYMBOL = GOLD_INDIA_ETF       # GOLDBEES.NS
-    SILVER_SYMBOL = SILVER_INDIA_ETF   # Try SILVERBEES, fallback to international
-    GOLD_ETF = GOLD_INDIA_ETF_ALT      # Alternative Indian ETF
-    SILVER_ETF = SILVER_SYMBOL_INTL    # Fallback to international if Indian not available
-    NEEDS_INR_CONVERSION = False       # Already in INR
-else:
-    # Use international prices (need INR conversion) - FOR PHYSICAL GOLD INVESTMENT
-    GOLD_SYMBOL = GOLD_SYMBOL_INTL
-    SILVER_SYMBOL = SILVER_SYMBOL_INTL
-    GOLD_ETF = GOLD_ETF_INTL
-    SILVER_ETF = SILVER_ETF_INTL
-    NEEDS_INR_CONVERSION = True
-
-# Note about MCX/NCDEX:
-# Yahoo Finance doesn't support MCX/NCDEX symbols directly
-# Using Indian ETFs is the best alternative for Indian market prices
-# ETF prices track actual Indian gold/silver prices closely
+DEFAULT_CHANNEL = 'physical'
+CHANNEL_DEFAULTS = {
+    # ETFs: whole units on the stock exchange, held in demat
+    'etf': {
+        'brokerage_per_order': 0.0,  # Many discount brokers charge nothing for delivery buys; others ₹20
+        'stamp_duty': 0.00015,       # 0.015% on delivery buys; no STT on gold ETFs
+        'expense_ratio': 0.008,      # Per year, taken from the fund's value (Gold BeES about 0.8%)
+    },
+    # Digital gold/silver bought in apps: not regulated by SEBI or RBI
+    'digital': {
+        'buy_premium': 0.015,    # Platform price above market (buy-sell spread is often 2-3% in all)
+        'sell_discount': 0.015,  # Platform buy-back price below market
+    },
+    # Coins and bars from banks or jewellers
+    'physical': {
+        'buy_premium': 0.03,     # Premium or making charge above market; coins often cost more
+        'sell_discount': 0.02,   # Deduction when selling back
+    },
+}
 
 # Data settings
 DEFAULT_HISTORY_DAYS = 365  # Days of historical data to fetch
@@ -76,7 +59,7 @@ DEFAULT_MONTHLY_BUDGET = 10000  # Default monthly budget in INR (₹10,000)
 TRADING_DAYS_PER_MONTH = 22  # Average trading days in a month
 MIN_DAILY_INVESTMENT_RATIO = 0.2  # Minimum investment as ratio of the day's base amount
 MAX_DAILY_INVESTMENT_RATIO = 3.0  # Maximum investment as ratio of the day's base amount
-ALLOCATION_CURVE_POWER = 2.0  # Higher = more of the range reserved for very low scores
+ALLOCATION_CURVE_POWER = 1.0  # 1 = straight line; higher values back-load more of the budget onto the last day
 
 # Cash reserve option (tested in the backtest): unspent budget rolls into next
 # month instead of being invested on the month's last trading day. Anything

@@ -31,6 +31,27 @@ def to_daily_index(df):
     return out[~out.index.duplicated(keep='last')].sort_index()
 
 
+def drop_price_glitches(df, window=7, max_ratio=2.0):
+    """
+    Drop one-off bad prices, such as days quoted before a unit split was applied.
+
+    A close is dropped if it is more than ``max_ratio`` times, or less than
+    1/``max_ratio`` of, the median close of the ``window`` days around it.
+    Real daily moves in gold and silver are far smaller than that.
+    """
+    if df.empty or 'Close' not in df:
+        return df
+    close = df['Close']
+    median = close.rolling(window, center=True, min_periods=1).median()
+    ratio = close / median
+    keep = (ratio <= max_ratio) & (ratio >= 1 / max_ratio)
+    dropped = int((~keep).sum())
+    if dropped:
+        logger.warning("Dropped %d glitched price(s): %s", dropped,
+                       ', '.join(str(d.date()) for d in df.index[~keep][:5]))
+    return df[keep]
+
+
 def align_rates(price_index, fx_rates, fallback_rate):
     """
     Return one USD/INR rate per price date.
@@ -73,8 +94,6 @@ class CommodityDataFetcher:
     def __init__(self):
         self.gold_symbol = config.GOLD_SYMBOL
         self.silver_symbol = config.SILVER_SYMBOL
-        self.needs_conversion = config.NEEDS_INR_CONVERSION
-        self.use_indian_exchange = config.USE_INDIAN_EXCHANGE
         self._usd_to_inr = None
 
     @property
@@ -117,43 +136,38 @@ class CommodityDataFetcher:
         low, high = FX_SANITY_RANGE
         return rates[(rates > low) & (rates < high)]
 
-    def fetch_historical_data(self, symbol, days=None, convert_to_inr=None):
+    def fetch_historical_data(self, symbol, days=None, convert_to_inr=True):
         """
         Fetch historical price data for a commodity
 
         Args:
-            symbol: Ticker symbol (e.g., 'GOLDBEES.NS' for Indian ETF or 'GC=F' for COMEX)
+            symbol: Ticker symbol (e.g., 'GC=F' for COMEX or 'GOLDBEES.NS' for an NSE ETF)
             days: Number of calendar days of historical data
-            convert_to_inr: If True, converts USD/oz prices to INR/gram (auto-detected if None)
+            convert_to_inr: If True, converts USD/oz prices to INR/gram (for COMEX);
+                use False for prices already in INR (NSE)
 
         Returns:
-            DataFrame with a date index and prices in INR (empty on failure)
+            DataFrame with a date index (empty on failure). Days without a
+            closing price are dropped.
         """
         if days is None:
             days = config.DEFAULT_HISTORY_DAYS
-        if convert_to_inr is None:
-            convert_to_inr = self.needs_conversion
 
         end_date = datetime.now()
         start_date = end_date - timedelta(days=days)
 
         try:
             df = yf.Ticker(symbol).history(start=start_date, end=end_date)
-
-            if df.empty and ('.NS' in symbol or '.BO' in symbol):
-                # Indian symbol failed, fall back to the international future
-                alt_symbol = config.GOLD_SYMBOL_INTL if 'GOLD' in symbol.upper() else config.SILVER_SYMBOL_INTL
-                logger.warning("No data for %s, trying %s", symbol, alt_symbol)
-                df = yf.Ticker(alt_symbol).history(start=start_date, end=end_date)
-                convert_to_inr = True
+            if not df.empty and 'Close' in df:
+                df = df.dropna(subset=['Close'])
 
             if df.empty:
-                # No silent fallback to GLD/SLV: their prices are per share,
-                # not per ounce, so converting them would give wrong rupee prices.
+                # No silent fallback to another symbol: ETF units, ETF shares and
+                # ounces are different things, so mixing them gives wrong prices.
                 logger.warning("No data for %s", symbol)
                 return pd.DataFrame()
 
-            df = to_daily_index(df)
+            df = drop_price_glitches(to_daily_index(df))
 
             if convert_to_inr:
                 fx_rates = self.fetch_fx_history(start=start_date - timedelta(days=10), end=end_date)
@@ -162,12 +176,6 @@ class CommodityDataFetcher:
                 else:
                     self._usd_to_inr = float(fx_rates.iloc[-1])
                 df = convert_usd_oz_to_inr_gram(df, fx_rates, config.APPROX_USD_TO_INR)
-
-            # GOLDBEES: 1 unit = 0.01 grams, so multiply by 100 for per-gram prices
-            if config.USE_INDIAN_EXCHANGE and symbol == config.GOLD_INDIA_ETF:
-                for col in PRICE_COLUMNS:
-                    if col in df.columns:
-                        df[col] = df[col] * 100
 
             return df
         except Exception as e:
@@ -183,12 +191,18 @@ class CommodityDataFetcher:
         return self.fetch_historical_data(self.silver_symbol, days)
 
     def get_commodity_data(self, commodity, days=None):
-        """Fetch 'gold' or 'silver' price data (in INR)"""
+        """Fetch 'gold' or 'silver' COMEX prices in INR per gram (before import duty and GST)"""
         if commodity == 'gold':
             return self.get_gold_data(days)
         if commodity == 'silver':
             return self.get_silver_data(days)
         raise ValueError(f"Unknown commodity: {commodity}")
+
+    def get_etf_data(self, commodity, days=None):
+        """Fetch the NSE ETF for 'gold' or 'silver', in INR per unit"""
+        if commodity not in config.ETF_SYMBOLS:
+            raise ValueError(f"Unknown commodity: {commodity}")
+        return self.fetch_historical_data(config.ETF_SYMBOLS[commodity], days, convert_to_inr=False)
 
     def get_latest_price(self, symbol):
         """Get the most recent price for a commodity"""

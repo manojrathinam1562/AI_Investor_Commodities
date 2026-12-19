@@ -6,6 +6,8 @@ import os
 from datetime import datetime
 import config
 
+DEFAULT_CHANNEL = 'physical'
+
 
 class InvestmentTracker:
     """Tracks investment history and calculates performance"""
@@ -28,6 +30,10 @@ class InvestmentTracker:
         if os.path.exists(self.history_file):
             try:
                 df = pd.read_csv(self.history_file, parse_dates=['date'])
+                # Records from before channels existed were physical/COMEX-priced grams
+                if 'channel' not in df.columns:
+                    df['channel'] = DEFAULT_CHANNEL
+                df['channel'] = df['channel'].fillna(DEFAULT_CHANNEL)
                 return df
             except Exception as e:
                 print(f"Error loading history: {e}")
@@ -38,8 +44,8 @@ class InvestmentTracker:
     def _create_empty_history(self):
         """Create empty history DataFrame"""
         return pd.DataFrame(columns=[
-            'date', 'commodity', 'price', 'amount_invested', 
-            'units_bought', 'price_score', 'strategy'
+            'date', 'commodity', 'price', 'amount_invested',
+            'units_bought', 'price_score', 'strategy', 'channel'
         ])
     
     def _save_history(self):
@@ -73,27 +79,33 @@ class InvestmentTracker:
         self.history = self._create_empty_history()
         self._save_history()
     
-    def add_investment(self, commodity, price, amount_invested, price_score, strategy='smart'):
+    def add_investment(self, commodity, price, amount_invested, price_score, strategy='smart',
+                       channel=DEFAULT_CHANNEL, units=None, date=None):
         """
         Record a new investment
-        
+
         Args:
             commodity: 'gold' or 'silver'
-            price: Price per unit at time of investment
-            amount_invested: Dollar amount invested
-            price_score: AI price score at time of investment
+            price: Price paid per gram or ETF unit
+            amount_invested: Rupees paid in total, including charges
+            price_score: Price score at time of investment
             strategy: Investment strategy used
+            channel: How it was bought: 'physical', 'digital' or 'etf'
+            units: Grams or units bought (default: amount_invested / price)
+            date: When it was bought (default: now)
         """
-        units_bought = amount_invested / price if price > 0 else 0
-        
+        if units is None:
+            units = amount_invested / price if price > 0 else 0
+
         new_entry = pd.DataFrame([{
-            'date': datetime.now(),
+            'date': pd.Timestamp(date) if date is not None else datetime.now(),
             'commodity': commodity,
             'price': price,
             'amount_invested': amount_invested,
-            'units_bought': units_bought,
+            'units_bought': units,
             'price_score': price_score,
-            'strategy': strategy
+            'strategy': strategy,
+            'channel': channel,
         }])
         
         self.history = pd.concat([self.history, new_entry], ignore_index=True)
@@ -168,6 +180,48 @@ class InvestmentTracker:
             'silver': silver_stats
         }
     
+    def get_holdings(self, value_per_unit):
+        """
+        Holdings grouped by metal and channel, valued at what they would fetch today.
+
+        Args:
+            value_per_unit: Function (commodity, channel) -> rupees one gram or
+                unit would fetch if sold today, or None if unknown
+
+        Returns:
+            DataFrame with commodity, channel, investments, invested, quantity,
+            average_price, value, profit_loss and roi_percent (value and the
+            numbers derived from it are NaN when the price is unknown)
+        """
+        columns = ['commodity', 'channel', 'investments', 'invested', 'quantity',
+                   'average_price', 'value', 'profit_loss', 'roi_percent']
+        if self.history.empty:
+            return pd.DataFrame(columns=columns)
+
+        df = self.history.copy()
+        df['channel'] = df['channel'].fillna(DEFAULT_CHANNEL)
+        df['amount_invested'] = pd.to_numeric(df['amount_invested'], errors='coerce')
+        df['units_bought'] = pd.to_numeric(df['units_bought'], errors='coerce')
+
+        rows = []
+        for (commodity, channel), group in df.groupby(['commodity', 'channel'], sort=True):
+            invested = group['amount_invested'].sum()
+            quantity = group['units_bought'].sum()
+            unit_value = value_per_unit(commodity, channel)
+            value = quantity * unit_value if unit_value is not None else float('nan')
+            rows.append({
+                'commodity': commodity,
+                'channel': channel,
+                'investments': len(group),
+                'invested': invested,
+                'quantity': quantity,
+                'average_price': invested / quantity if quantity > 0 else float('nan'),
+                'value': value,
+                'profit_loss': value - invested,
+                'roi_percent': (value - invested) / invested * 100 if invested > 0 else float('nan'),
+            })
+        return pd.DataFrame(rows, columns=columns)
+
     def spent_in_month(self, when=None, commodity=None):
         """
         Total amount recorded in the calendar month containing ``when``.
