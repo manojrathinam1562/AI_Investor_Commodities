@@ -1,324 +1,353 @@
 """
 AI Analysis Engine - Analyzes price trends and generates investment signals
 """
+import logging
+
 import numpy as np
 import pandas as pd
-from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import RandomForestRegressor
+
 import config
+
+logger = logging.getLogger(__name__)
+
+INDICATOR_COLUMNS = ('MA_Short', 'MA_Long', 'RSI', 'BB_Lower', 'BB_Upper')
+FORECAST_MIN_HISTORY = 60  # Closing prices needed before the forecast runs
+FORECAST_BAND_Z = 1.96  # Width of the forecast band: about 95% if daily returns were normal
+
+
+def _percentile_of_last(window):
+    """Share of earlier prices in the window that are below the last one (0-100)."""
+    if len(window) < 2:
+        return np.nan
+    return float((window[:-1] < window[-1]).mean() * 100)
+
+
+def forecast_path(close, steps):
+    """
+    Forecast the next ``steps`` closing prices from a price history.
+
+    Blends three simple projections: the straight-line trend of the last 14
+    closes (40%), the recent slope of the 7-day average (30%) and a pull
+    towards the 30-day average (30%). One step is one trading day.
+
+    Args:
+        close: Series or array of closing prices, oldest first
+        steps: Number of trading days to forecast
+
+    Returns:
+        (predicted prices, one-standard-deviation uncertainty) as numpy
+        arrays of length ``steps``, or None if there is too little history
+    """
+    close = pd.Series(np.asarray(close, dtype=float)).dropna()
+    if len(close) < FORECAST_MIN_HISTORY or steps < 1:
+        return None
+
+    current = close.iloc[-1]
+    returns = close.pct_change()
+    ma_7 = close.rolling(7).mean()
+    ma_30 = close.rolling(30).mean()
+    volatility = returns.rolling(10).std().iloc[-1]
+    if not np.isfinite(volatility):
+        volatility = 0.0
+
+    recent = close.tail(14).to_numpy()
+    trend_slope = np.polyfit(np.arange(len(recent)), recent, 1)[0]
+    ma_velocity = (ma_7.iloc[-1] - ma_7.iloc[-6]) / 5
+    ma_30_target = ma_30.iloc[-1]
+    reversion_factor = 0.1  # Close 10% of the gap to the 30-day average each day
+
+    h = np.arange(1, steps + 1)
+    trend_pred = current + trend_slope * h
+    ma_pred = current + ma_velocity * h
+    reversion_pred = current + (ma_30_target - current) * (1 - (1 - reversion_factor) ** h)
+    predicted = 0.40 * trend_pred + 0.30 * ma_pred + 0.30 * reversion_pred
+    sigma = volatility * current * np.sqrt(h)
+    return predicted, sigma
 
 
 class AIAnalysisEngine:
     """AI-powered analysis for commodity price trends and investment signals"""
-    
-    def __init__(self):
-        self.scaler = StandardScaler()
-        
+
     def calculate_technical_indicators(self, df):
         """
         Calculate technical indicators for price analysis
-        
+
         Args:
-            df: DataFrame with OHLCV data
-            
+            df: DataFrame with at least a Close column
+
         Returns:
             DataFrame with added technical indicators
         """
         df = df.copy()
-        
-        # Moving Averages
-        df['MA_Short'] = df['Close'].rolling(window=config.MA_SHORT).mean()
-        df['MA_Long'] = df['Close'].rolling(window=config.MA_LONG).mean()
-        
-        # Rate of Change
-        df['ROC'] = df['Close'].pct_change(periods=10) * 100
-        
-        # Volatility (Standard Deviation)
-        df['Volatility'] = df['Close'].rolling(window=20).std()
-        
-        # Relative Strength Index (RSI)
-        df['RSI'] = self.calculate_rsi(df['Close'])
-        
-        # Bollinger Bands
-        df['BB_Middle'] = df['Close'].rolling(window=20).mean()
-        bb_std = df['Close'].rolling(window=20).std()
+        close = df['Close']
+
+        df['MA_Short'] = close.rolling(window=config.MA_SHORT).mean()
+        df['MA_Long'] = close.rolling(window=config.MA_LONG).mean()
+        df['ROC'] = close.pct_change(periods=10) * 100
+        df['Volatility'] = close.rolling(window=20).std()
+        df['RSI'] = self.calculate_rsi(close)
+
+        df['BB_Middle'] = close.rolling(window=20).mean()
+        bb_std = close.rolling(window=20).std()
         df['BB_Upper'] = df['BB_Middle'] + (bb_std * 2)
         df['BB_Lower'] = df['BB_Middle'] - (bb_std * 2)
-        
-        # Price momentum
-        df['Momentum'] = df['Close'] - df['Close'].shift(10)
-        
+
+        df['Momentum'] = close - close.shift(10)
         return df
-    
+
     def calculate_rsi(self, prices, period=14):
-        """Calculate Relative Strength Index"""
+        """Calculate Relative Strength Index (simple-average version)"""
         delta = prices.diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-        
-        rs = gain / loss
-        rsi = 100 - (100 / (1 + rs))
+        gain = delta.clip(lower=0).rolling(window=period).mean()
+        loss = (-delta.clip(upper=0)).rolling(window=period).mean()
+
+        rsi = 100 - (100 / (1 + gain / loss))
+        # Only gains in the window: RSI is 100. No moves at all: undefined (NaN).
+        rsi = rsi.where(loss != 0, np.where(gain > 0, 100.0, np.nan))
         return rsi
-    
-    def calculate_price_score(self, df, lookback_days=None):
+
+    def price_score_components(self, df, lookback_days=None):
         """
-        Calculate a price score indicating if current price is high or low
-        Score: 0-100, where 0 = very low price (BUY MORE), 100 = very high price (BUY LESS)
-        
+        Price score for every day, with the parts it is made of.
+
+        Every value uses only prices up to and including that day, so the
+        same numbers can be used for today's signal and for backtests.
+
         Args:
-            df: DataFrame with price data and indicators
-            lookback_days: Days to consider for price analysis
-            
+            df: DataFrame with a Close column (indicators are added if missing)
+            lookback_days: Window for the percentile part (default from config)
+
         Returns:
-            Price score (0-100)
+            DataFrame with columns percentile, moving_average, rsi, bollinger
+            (each 0-100) and score (0 = very low price, buy more; 100 = very
+            high price, buy less). Days with fewer than
+            ``config.MIN_SCORE_HISTORY`` prices score a neutral 50.
         """
         if lookback_days is None:
             lookback_days = config.PRICE_PERCENTILE_WINDOW
-            
-        if df.empty or len(df) < lookback_days:
-            return 50  # Neutral score if insufficient data
-        
-        recent_df = df.tail(lookback_days).copy()
-        current_price = df['Close'].iloc[-1]
-        
-        # 1. Percentile Score (40% weight)
-        price_percentile = (recent_df['Close'] < current_price).sum() / len(recent_df) * 100
-        
-        # 2. Moving Average Score (30% weight)
-        ma_short = df['MA_Short'].iloc[-1] if 'MA_Short' in df else current_price
-        ma_long = df['MA_Long'].iloc[-1] if 'MA_Long' in df else current_price
-        
-        # If price is below both MAs, it's a buy signal (low score)
-        if pd.notna(ma_short) and pd.notna(ma_long):
-            if current_price < ma_short and current_price < ma_long:
-                ma_score = 20  # Strong buy signal
-            elif current_price > ma_short and current_price > ma_long:
-                ma_score = 80  # Strong sell signal
-            else:
-                ma_score = 50  # Neutral
-        else:
-            ma_score = 50
-        
-        # 3. RSI Score (20% weight)
-        rsi = df['RSI'].iloc[-1] if 'RSI' in df and pd.notna(df['RSI'].iloc[-1]) else 50
-        # RSI < 30 = oversold (buy), RSI > 70 = overbought (don't buy)
-        if rsi < 30:
-            rsi_score = 20
-        elif rsi > 70:
-            rsi_score = 80
-        else:
-            rsi_score = rsi * 0.7  # Scale to 0-70
-        
-        # 4. Bollinger Bands Score (10% weight)
-        bb_score = 50
-        if 'BB_Lower' in df and 'BB_Upper' in df:
-            bb_lower = df['BB_Lower'].iloc[-1]
-            bb_upper = df['BB_Upper'].iloc[-1]
-            if pd.notna(bb_lower) and pd.notna(bb_upper):
-                bb_range = bb_upper - bb_lower
-                if bb_range > 0:
-                    bb_position = (current_price - bb_lower) / bb_range * 100
-                    bb_score = bb_position
-        
-        # Weighted combination
-        final_score = (
-            price_percentile * 0.40 +
-            ma_score * 0.30 +
-            rsi_score * 0.20 +
-            bb_score * 0.10
-        )
-        
-        return np.clip(final_score, 0, 100)
-    
+        lookback_days = max(int(lookback_days), 2)
+
+        if df.empty:
+            return pd.DataFrame(columns=['percentile', 'moving_average', 'rsi', 'bollinger', 'score'])
+
+        if not all(col in df.columns for col in INDICATOR_COLUMNS):
+            df = self.calculate_technical_indicators(df)
+
+        close = df['Close'].astype(float)
+        min_periods = min(config.MIN_SCORE_HISTORY, lookback_days)
+
+        # 1. Where today's price sits among the last `lookback_days` prices
+        percentile = close.rolling(lookback_days, min_periods=min_periods).apply(_percentile_of_last, raw=True)
+
+        # 2. Below both moving averages = cheap, above both = expensive
+        ma_short, ma_long = df['MA_Short'], df['MA_Long']
+        ma_score = pd.Series(
+            np.select(
+                [(close < ma_short) & (close < ma_long), (close > ma_short) & (close > ma_long)],
+                [20.0, 80.0],
+                default=50.0,
+            ),
+            index=df.index,
+        ).where(ma_short.notna() & ma_long.notna(), 50.0)
+
+        # 3. RSI is already on a 0-100 scale (low = oversold = cheap)
+        rsi_score = df['RSI'].clip(0, 100).fillna(50.0)
+
+        # 4. Position inside the Bollinger Bands (lower band = 0, upper band = 100)
+        band_width = df['BB_Upper'] - df['BB_Lower']
+        bb_score = ((close - df['BB_Lower']) / band_width * 100).where(band_width > 0)
+        bb_score = bb_score.clip(0, 100).fillna(50.0)
+
+        w = config.SCORE_WEIGHTS
+        score = (
+            percentile * w['percentile']
+            + ma_score * w['moving_average']
+            + rsi_score * w['rsi']
+            + bb_score * w['bollinger']
+        ).clip(0, 100)
+        score = score.where(percentile.notna(), 50.0)
+
+        return pd.DataFrame({
+            'percentile': percentile.fillna(50.0),
+            'moving_average': ma_score,
+            'rsi': rsi_score,
+            'bollinger': bb_score,
+            'score': score,
+        }, index=df.index)
+
+    def price_score_series(self, df, lookback_days=None):
+        """Price score (0-100) for every day; see ``price_score_components``."""
+        return self.price_score_components(df, lookback_days)['score']
+
+    def calculate_price_score(self, df, lookback_days=None):
+        """
+        Price score for the latest day.
+        Score: 0-100, where 0 = very low price (BUY MORE), 100 = very high price (BUY LESS)
+        """
+        scores = self.price_score_series(df, lookback_days)
+        return float(scores.iloc[-1]) if len(scores) else 50.0
+
     def predict_trend(self, df, days_ahead=5):
         """
-        Predict price trend using simple ML model
-        
-        Args:
-            df: DataFrame with price data
-            days_ahead: Days to predict ahead
-            
+        Experimental: guess the price direction over the next ``days_ahead``
+        trading days with a small random forest on recent returns and volatility.
+
         Returns:
-            Predicted trend direction ('up', 'down', 'neutral')
+            'up', 'down' or 'neutral'
         """
         if len(df) < 30:
             return 'neutral'
-        
+
         try:
-            # Prepare features
-            df_features = df[['Close', 'Volume']].copy()
-            df_features['Returns'] = df_features['Close'].pct_change()
-            df_features['Volatility'] = df_features['Returns'].rolling(window=10).std()
-            df_features = df_features.dropna()
-            
-            if len(df_features) < 20:
+            close = df['Close'].astype(float)
+            features = pd.DataFrame({'Returns': close.pct_change()}, index=df.index)
+            features['Volatility'] = features['Returns'].rolling(window=10).std()
+            features['Target'] = close.shift(-days_ahead) / close - 1
+            features = features.dropna(subset=['Returns', 'Volatility'])
+
+            # Train on days whose outcome is known, predict from the latest day.
+            train = features.dropna(subset=['Target'])
+            if len(train) < 20:
                 return 'neutral'
-            
-            # Create target (future returns)
-            df_features['Target'] = df_features['Close'].shift(-days_ahead) / df_features['Close'] - 1
-            df_features = df_features.dropna()
-            
-            if len(df_features) < 20:
-                return 'neutral'
-            
-            # Train simple model
-            X = df_features[['Returns', 'Volatility']].values
-            y = df_features['Target'].values
-            
+
             model = RandomForestRegressor(n_estimators=50, max_depth=5, random_state=42)
-            model.fit(X[:-1], y[:-1])
-            
-            # Predict
-            prediction = model.predict(X[-1:])
-            
-            if prediction[0] > 0.02:
+            model.fit(train[['Returns', 'Volatility']].to_numpy(), train['Target'].to_numpy())
+            prediction = model.predict(features[['Returns', 'Volatility']].iloc[[-1]].to_numpy())[0]
+
+            if prediction > 0.02:
                 return 'up'
-            elif prediction[0] < -0.02:
+            if prediction < -0.02:
                 return 'down'
-            else:
-                return 'neutral'
-                
-        except Exception as e:
-            print(f"Trend prediction error: {e}")
             return 'neutral'
-    
+        except Exception as e:
+            logger.warning("Trend prediction error: %s", e)
+            return 'neutral'
+
     def predict_future_prices(self, df, days_ahead=22):
         """
-        Predict future prices using ensemble of methods
-        
-        Args:
-            df: Historical price DataFrame
-            days_ahead: Number of days to forecast
-            
+        Forecast the next ``days_ahead`` trading days (weekdays after the last price).
+
         Returns:
-            List of dictionaries with date, predicted_price, confidence
+            List of dictionaries with date, predicted_price, uncertainty (one
+            standard deviation), price_lower and price_upper (a band of about
+            95%), or None if there is too little history
         """
-        if len(df) < 60:
+        result = forecast_path(df['Close'], days_ahead)
+        if result is None:
             return None
-        
-        try:
-            # Calculate technical features
-            df_features = df[['Close', 'Volume']].copy()
-            df_features['Returns'] = df_features['Close'].pct_change()
-            df_features['MA_7'] = df_features['Close'].rolling(window=7).mean()
-            df_features['MA_14'] = df_features['Close'].rolling(window=14).mean()
-            df_features['MA_30'] = df_features['Close'].rolling(window=30).mean()
-            df_features['Volatility'] = df_features['Returns'].rolling(window=10).std()
-            df_features['Momentum'] = df_features['Close'] - df_features['Close'].shift(5)
-            df_features = df_features.dropna()
-            
-            if len(df_features) < 30:
-                return None
-            
-            # Get current values
-            current_price = df_features['Close'].iloc[-1]
-            recent_volatility = df_features['Volatility'].iloc[-1]
-            ma_trend = (df_features['MA_7'].iloc[-1] - df_features['MA_30'].iloc[-1]) / df_features['MA_30'].iloc[-1]
-            
-            # Method 1: Linear trend extrapolation
-            recent_prices = df_features['Close'].tail(14).values
-            x = np.arange(len(recent_prices))
-            z = np.polyfit(x, recent_prices, 1)
-            trend_slope = z[0]
-            
-            # Method 2: Moving average momentum
-            ma_velocity = (df_features['MA_7'].iloc[-1] - df_features['MA_7'].iloc[-5]) / 5
-            
-            # Method 3: Mean reversion (assume prices revert to 30-day MA)
-            ma_30_target = df_features['MA_30'].iloc[-1]
-            reversion_factor = 0.1  # 10% reversion per day
-            
-            predictions = []
-            from datetime import date, timedelta
-            
-            for day in range(1, days_ahead + 1):
-                # Skip weekends
-                target_date = date.today() + timedelta(days=day)
-                if target_date.weekday() >= 5:  # Saturday or Sunday
-                    continue
-                
-                # Ensemble prediction
-                # Weight: 40% trend, 30% MA momentum, 30% mean reversion
-                trend_pred = current_price + (trend_slope * day)
-                ma_pred = current_price + (ma_velocity * day)
-                reversion_pred = current_price + (ma_30_target - current_price) * (1 - (1 - reversion_factor) ** day)
-                
-                predicted_price = (
-                    0.40 * trend_pred +
-                    0.30 * ma_pred +
-                    0.30 * reversion_pred
-                )
-                
-                # Add slight volatility-based uncertainty (prices don't move in straight lines)
-                # Uncertainty increases with forecast horizon
-                uncertainty = recent_volatility * current_price * np.sqrt(day) * 0.5
-                
-                # Calculate confidence (decreases with time)
-                confidence = max(50, 95 - (day * 2))  # Start at 95%, decrease 2% per day
-                
-                predictions.append({
-                    'date': target_date,
-                    'predicted_price': predicted_price,
-                    'uncertainty': uncertainty,
-                    'confidence': confidence,
-                    'price_lower': predicted_price - uncertainty,
-                    'price_upper': predicted_price + uncertainty
-                })
-                
-                if len(predictions) >= days_ahead:
-                    break
-            
-            return predictions
-            
-        except Exception as e:
-            print(f"Price prediction error: {e}")
+        predicted, sigma = result
+
+        last_date = pd.Timestamp(df.index[-1]).normalize()
+        dates = pd.bdate_range(last_date + pd.Timedelta(days=1), periods=days_ahead)
+
+        return [
+            {
+                'date': date.date(),
+                'predicted_price': float(price),
+                'uncertainty': float(s),
+                'price_lower': float(price - FORECAST_BAND_Z * s),
+                'price_upper': float(price + FORECAST_BAND_Z * s),
+            }
+            for date, price, s in zip(dates, predicted, sigma)
+        ]
+
+    def evaluate_forecast(self, df, horizon=22, step=5, max_origins=100):
+        """
+        Check the forecast against the simplest guess: "the price stays where it is".
+
+        Replays the forecast from past days (every ``step`` trading days, most
+        recent ``max_origins`` of them) and compares its error ``horizon``
+        trading days later with the error of the no-change guess.
+
+        Returns:
+            Dictionary with n_tests, forecast_error_pct and naive_error_pct
+            (mean absolute error as % of price), forecast_wins_pct (share of
+            tests where the forecast was closer), direction_hit_pct (share of
+            tests where it got the direction right) and beats_naive; or None
+            if there is too little history
+        """
+        close = df['Close'].astype(float).dropna().to_numpy()
+        first_origin = FORECAST_MIN_HISTORY - 1
+        last_origin = len(close) - 1 - horizon
+        if last_origin < first_origin:
             return None
-        except Exception as e:
-            print(f"Prediction error: {e}")
-            return 'neutral'
-    
+
+        origins = list(range(last_origin, first_origin - 1, -step))[:max_origins]
+        forecast_errors, naive_errors, wins, direction_hits = [], [], [], []
+        for t in origins:
+            window = close[max(0, t + 1 - 2 * FORECAST_MIN_HISTORY):t + 1]
+            result = forecast_path(window, horizon)
+            if result is None:
+                continue
+            predicted = result[0][-1]
+            current, actual = close[t], close[t + horizon]
+            forecast_err = abs(predicted - actual) / actual * 100
+            naive_err = abs(current - actual) / actual * 100
+            forecast_errors.append(forecast_err)
+            naive_errors.append(naive_err)
+            wins.append(forecast_err < naive_err)
+            direction_hits.append(np.sign(predicted - current) == np.sign(actual - current))
+
+        if not forecast_errors:
+            return None
+
+        forecast_error = float(np.mean(forecast_errors))
+        naive_error = float(np.mean(naive_errors))
+        return {
+            'n_tests': len(forecast_errors),
+            'horizon': horizon,
+            'forecast_error_pct': forecast_error,
+            'naive_error_pct': naive_error,
+            'forecast_wins_pct': float(np.mean(wins) * 100),
+            'direction_hit_pct': float(np.mean(direction_hits) * 100),
+            'beats_naive': forecast_error < naive_error,
+        }
+
     def generate_investment_signal(self, df, analysis_days=None):
         """
         Generate investment signal with detailed metrics
-        
+
         Args:
-            df: DataFrame with price data
-            analysis_days: Number of days for price statistics (default from config)
-            
+            df: DataFrame with price history. Pass more history than
+                ``analysis_days`` so the moving averages and RSI are warmed up.
+            analysis_days: Window for the price percentile and price statistics
+
         Returns:
             Dictionary with investment signal and metrics
         """
         if analysis_days is None:
             analysis_days = config.PRICE_PERCENTILE_WINDOW
-            
-        # Add technical indicators
+
         df_analyzed = self.calculate_technical_indicators(df)
-        
-        # Calculate price score
-        price_score = self.calculate_price_score(df_analyzed)
-        
-        # Predict trend
-        trend = self.predict_trend(df)
-        
-        # Get current price and statistics
+        components = self.price_score_components(df_analyzed, lookback_days=analysis_days)
+        latest = components.iloc[-1]
+        price_score = float(latest['score'])
+
         current_price = df['Close'].iloc[-1]
         recent_prices = df['Close'].tail(analysis_days)
-        
+
         signal = {
             'current_price': current_price,
+            'price_date': pd.Timestamp(df.index[-1]),
             'price_score': price_score,  # 0-100 (0=very low, 100=very high)
-            'trend': trend,
-            'rsi': df_analyzed['RSI'].iloc[-1] if 'RSI' in df_analyzed else None,
-            'volatility': df_analyzed['Volatility'].iloc[-1] if 'Volatility' in df_analyzed else None,
-            'ma_short': df_analyzed['MA_Short'].iloc[-1] if 'MA_Short' in df_analyzed else None,
-            'ma_long': df_analyzed['MA_Long'].iloc[-1] if 'MA_Long' in df_analyzed else None,
+            'score_components': {
+                'percentile': float(latest['percentile']),
+                'moving_average': float(latest['moving_average']),
+                'rsi': float(latest['rsi']),
+                'bollinger': float(latest['bollinger']),
+            },
+            'trend': self.predict_trend(df),
+            'rsi': df_analyzed['RSI'].iloc[-1],
+            'volatility': df_analyzed['Volatility'].iloc[-1],
+            'ma_short': df_analyzed['MA_Short'].iloc[-1],
+            'ma_long': df_analyzed['MA_Long'].iloc[-1],
             'analysis_days': analysis_days,
             'min_price': recent_prices.min(),
             'max_price': recent_prices.max(),
             'mean_price': recent_prices.mean(),
         }
-        
-        # Investment recommendation
+
         if price_score < 30:
             signal['recommendation'] = 'STRONG BUY - Price is LOW'
         elif price_score < 45:
@@ -329,37 +358,24 @@ class AIAnalysisEngine:
             signal['recommendation'] = 'REDUCE - Price is above average'
         else:
             signal['recommendation'] = 'MINIMAL - Price is HIGH'
-        
+
         return signal
 
 
 if __name__ == "__main__":
-    # Test the analysis engine
     from data_fetcher import CommodityDataFetcher
-    
+
     fetcher = CommodityDataFetcher()
     engine = AIAnalysisEngine()
-    
-    print("Analyzing Gold...")
-    gold_df = fetcher.get_gold_data(days=180)
-    gold_signal = engine.generate_investment_signal(gold_df)
-    
-    print(f"\nGold Analysis:")
-    print(f"  Current Price: ${gold_signal['current_price']:.2f}")
-    print(f"  Price Score: {gold_signal['price_score']:.1f}/100")
-    print(f"  Trend: {gold_signal['trend']}")
-    print(f"  RSI: {gold_signal['rsi']:.1f}" if gold_signal['rsi'] else "  RSI: N/A")
-    print(f"  Recommendation: {gold_signal['recommendation']}")
-    
-    print("\n" + "="*50)
-    
-    print("\nAnalyzing Silver...")
-    silver_df = fetcher.get_silver_data(days=180)
-    silver_signal = engine.generate_investment_signal(silver_df)
-    
-    print(f"\nSilver Analysis:")
-    print(f"  Current Price: ${silver_signal['current_price']:.2f}")
-    print(f"  Price Score: {silver_signal['price_score']:.1f}/100")
-    print(f"  Trend: {silver_signal['trend']}")
-    print(f"  RSI: {silver_signal['rsi']:.1f}" if silver_signal['rsi'] else "  RSI: N/A")
-    print(f"  Recommendation: {silver_signal['recommendation']}")
+
+    for name in ('gold', 'silver'):
+        df = fetcher.get_commodity_data(name, days=config.ANALYSIS_HISTORY_DAYS)
+        if df.empty:
+            print(f"No {name} data")
+            continue
+        sig = engine.generate_investment_signal(df, analysis_days=config.DEFAULT_ANALYSIS_DAYS)
+        print(f"\n{name.title()} Analysis:")
+        print(f"  Current Price: ₹{sig['current_price']:.2f}/g")
+        print(f"  Price Score: {sig['price_score']:.1f}/100")
+        print(f"  Trend (experimental): {sig['trend']}")
+        print(f"  Recommendation: {sig['recommendation']}")

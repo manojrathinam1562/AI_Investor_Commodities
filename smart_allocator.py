@@ -1,276 +1,177 @@
 """
-Smart Investment Allocator - Distributes monthly budget across daily investments
+Smart Investment Allocator - decides how much of the monthly budget to invest each day
+
+The rule only uses what is known on the day:
+
+    base amount  = budget left this month / trading days left this month
+    today        = base amount x multiplier(price score)
+
+The multiplier is high when the price score is low (cheap) and low when it is
+high (expensive). Spending more today lowers the base amount for the rest of
+the month, and spending less raises it, so the month's budget is used up
+without knowing future prices. On the last trading day whatever is left is
+invested (or, with the cash-reserve option, carried into next month).
 """
-import numpy as np
+from datetime import date
+
 import pandas as pd
-from datetime import datetime, timedelta
+
 import config
 
 
+def remaining_trading_days(today=None):
+    """
+    Weekdays from ``today`` (inclusive) to the end of its month.
+
+    Exchange holidays are not known here, so they count as trading days.
+    Always at least 1.
+    """
+    today = pd.Timestamp(today or date.today()).normalize()
+    month_end = today + pd.offsets.MonthEnd(0)
+    return max(1, len(pd.bdate_range(today, month_end)))
+
+
 class SmartAllocator:
-    """Allocates investment amounts inversely proportional to prices"""
-    
-    def __init__(self, monthly_budget):
+    """Allocates investment amounts inversely to how expensive the price looks"""
+
+    def __init__(self, monthly_budget, min_ratio=None, max_ratio=None, curve_power=None):
         """
-        Initialize allocator with monthly budget
-        
         Args:
-            monthly_budget: Total budget for the month (in USD)
+            monthly_budget: Total budget for the month (INR)
+            min_ratio: Smallest multiplier of the day's base amount (default from config)
+            max_ratio: Largest multiplier of the day's base amount (default from config)
+            curve_power: Shape of the score-to-multiplier curve (default from config)
         """
         self.monthly_budget = monthly_budget
         self.daily_average = monthly_budget / config.TRADING_DAYS_PER_MONTH
-        
+        self.min_ratio = config.MIN_DAILY_INVESTMENT_RATIO if min_ratio is None else min_ratio
+        self.max_ratio = config.MAX_DAILY_INVESTMENT_RATIO if max_ratio is None else max_ratio
+        self.curve_power = config.ALLOCATION_CURVE_POWER if curve_power is None else curve_power
+
+    def multiplier(self, price_score):
+        """
+        Multiplier of the day's base amount for a price score (0-100).
+
+        Score 0 gives ``max_ratio``, score 100 gives ``min_ratio``, and the
+        curve between them is steeper near low scores.
+        """
+        cheapness = (100 - min(max(float(price_score), 0.0), 100.0)) / 100
+        return self.min_ratio + (self.max_ratio - self.min_ratio) * cheapness ** self.curve_power
+
     def calculate_daily_allocation(self, price_score):
+        """Amount for a typical day: the plain daily average x multiplier."""
+        return self.daily_average * self.multiplier(price_score)
+
+    def todays_amount(self, price_score, remaining_budget, remaining_days, invest_rest_on_last_day=True):
         """
-        Calculate daily investment amount based on price score
-        
-        VERY aggressive inverse relationship:
-        - Low price score (0-30) = MAXIMUM investment (200-300% of average)
-        - Medium price score (40-60) = Average investment (80-120% of average)
-        - High price score (70-100) = MINIMAL investment (20-50% of average)
-        
+        Amount to invest today.
+
         Args:
-            price_score: Price score from AI analysis (0-100)
-            
+            price_score: Today's price score (0-100)
+            remaining_budget: Budget not yet invested this month
+            remaining_days: Trading days left this month, including today
+            invest_rest_on_last_day: If True, the last day invests everything
+                left; if False, the last day follows the rule like any other
+                day and the rest is carried over
+
         Returns:
-            Investment amount for the day
+            Amount to invest, between 0 and ``remaining_budget``
         """
-        # Invert the score (low prices = high allocation)
-        inverted_score = 100 - price_score
-        
-        # Map inverted score to allocation multiplier
-        # Using MORE aggressive exponential curve (power of 2)
-        normalized_score = inverted_score / 100  # 0 to 1
-        
-        # Very aggressive exponential multiplier
-        multiplier = config.MIN_DAILY_INVESTMENT_RATIO + (
-            (config.MAX_DAILY_INVESTMENT_RATIO - config.MIN_DAILY_INVESTMENT_RATIO) * 
-            (normalized_score ** 2.0)  # Steeper curve = more aggressive
-        )
-        
-        daily_amount = self.daily_average * multiplier
-        
-        return daily_amount
-    
-    def generate_monthly_plan(self, daily_signals, month_days=None):
+        if remaining_budget <= 0:
+            return 0.0
+        if remaining_days <= 1 and invest_rest_on_last_day:
+            return float(remaining_budget)
+        base = remaining_budget / max(remaining_days, 1)
+        return float(min(base * self.multiplier(price_score), remaining_budget))
+
+    def plan_month(self, price_scores, budget=None, prices=None, dates=None, invest_rest_on_last_day=True):
         """
-        Generate complete monthly investment plan
-        
+        Apply the daily rule over a sequence of days.
+
         Args:
-            daily_signals: List of dictionaries with date and price_score
-            month_days: Number of trading days in month
-            
+            price_scores: Price score for each remaining trading day, in order
+            budget: Budget to spread over these days (default: the monthly budget)
+            prices: Optional price per day, to work out grams bought
+            dates: Optional date per day
+            invest_rest_on_last_day: See ``todays_amount``
+
         Returns:
-            DataFrame with daily investment plan
+            DataFrame with date, price, price_score, multiplier,
+            daily_investment, units_to_buy, cumulative_investment and
+            remaining_budget per day
         """
-        if month_days is None:
-            month_days = config.TRADING_DAYS_PER_MONTH
-        
-        # Calculate raw allocations
-        allocations = []
-        for signal in daily_signals[:month_days]:
-            amount = self.calculate_daily_allocation(signal['price_score'])
-            allocations.append({
-                'date': signal.get('date', datetime.now()),
-                'price': signal.get('price', 0),
-                'price_score': signal['price_score'],
-                'raw_allocation': amount
+        if budget is None:
+            budget = self.monthly_budget
+        scores = list(price_scores)
+        n = len(scores)
+        prices = list(prices) if prices is not None else [None] * n
+        dates = list(dates) if dates is not None else [None] * n
+
+        rows = []
+        remaining = float(budget)
+        for i, score in enumerate(scores):
+            amount = self.todays_amount(score, remaining, n - i, invest_rest_on_last_day)
+            remaining -= amount
+            price = prices[i]
+            rows.append({
+                'date': dates[i],
+                'price': price,
+                'price_score': score,
+                'multiplier': self.multiplier(score),
+                'daily_investment': amount,
+                'units_to_buy': amount / price if price else 0.0,
+                'remaining_budget': remaining,
             })
-        
-        # Normalize to match exact monthly budget
-        total_raw = sum(a['raw_allocation'] for a in allocations)
-        adjustment_factor = self.monthly_budget / total_raw if total_raw > 0 else 1
-        
-        for allocation in allocations:
-            allocation['daily_investment'] = allocation['raw_allocation'] * adjustment_factor
-            allocation['units_to_buy'] = (
-                allocation['daily_investment'] / allocation['price'] 
-                if allocation['price'] > 0 else 0
-            )
-        
-        df = pd.DataFrame(allocations)
-        
-        # Add cumulative columns
+
+        df = pd.DataFrame(rows, columns=[
+            'date', 'price', 'price_score', 'multiplier',
+            'daily_investment', 'units_to_buy', 'remaining_budget',
+        ])
         df['cumulative_investment'] = df['daily_investment'].cumsum()
         df['cumulative_units'] = df['units_to_buy'].cumsum()
-        
         return df
-    
-    def simulate_investment_strategy(self, df_prices, strategy='smart', lookback_days=None):
+
+    def get_allocation_summary(self, price_score, remaining_budget=None, remaining_days=None):
         """
-        Simulate different investment strategies for comparison
-        
-        Args:
-            df_prices: DataFrame with historical prices
-            strategy: 'smart', 'fixed', or 'random'
-            lookback_days: Number of days to look back for simulation (uses analysis period)
-            
-        Returns:
-            Dictionary with simulation results
+        Human-readable allocation for today.
+
+        With ``remaining_budget`` and ``remaining_days`` the amount follows the
+        daily rule; without them it is the plain daily average x multiplier.
         """
-        from ai_analysis import AIAnalysisEngine
-        
-        engine = AIAnalysisEngine()
-        
-        # Use the analysis period specified by user
-        if lookback_days is None:
-            lookback_days = 90
-        
-        # Use ALL available trading days from the lookback period for better comparison
-        # This gives us more data points to see the strategy difference
-        if len(df_prices) < lookback_days + 30:
-            # Not enough data
-            start_idx = 30
-            end_idx = len(df_prices)
+        multiplier = self.multiplier(price_score)
+        if remaining_budget is None or remaining_days is None:
+            base = self.daily_average
+            daily_amount = base * multiplier
         else:
-            # Use the full lookback window
-            end_idx = len(df_prices)
-            start_idx = max(30, end_idx - lookback_days)
-        
-        # Analyze each day in the period
-        daily_data = []
-        for i in range(start_idx, end_idx):
-            if i < 30:  # Need minimum historical data
-                continue
-            historical_slice = df_prices.iloc[:i+1]
-            
-            # Calculate price score using the lookback window
-            price_score = engine.calculate_price_score(historical_slice, lookback_days=min(lookback_days, i))
-            current_price = historical_slice['Close'].iloc[-1]
-            
-            daily_data.append({
-                'date': df_prices.index[i],
-                'price': current_price,
-                'price_score': price_score
-            })
-        
-        # Limit to 22 trading days for monthly comparison
-        if len(daily_data) > config.TRADING_DAYS_PER_MONTH:
-            # Take evenly spaced samples to represent the period
-            step = len(daily_data) // config.TRADING_DAYS_PER_MONTH
-            daily_data = [daily_data[i] for i in range(0, len(daily_data), max(1, step))][:config.TRADING_DAYS_PER_MONTH]
-        
-        # Limit to actual trading days per month
-        max_days = min(len(daily_data), config.TRADING_DAYS_PER_MONTH)
-        
-        # Calculate allocations based on strategy
-        if strategy == 'smart':
-            # Our smart allocation (inverse to price)
-            plan = self.generate_monthly_plan(daily_data[:max_days], month_days=max_days)
-            
-        elif strategy == 'fixed':
-            # Traditional DCA (fixed amount daily)
-            fixed_amount = self.daily_average
-            plan = pd.DataFrame([
-                {
-                    'date': d['date'],
-                    'price': d['price'],
-                    'price_score': d['price_score'],
-                    'daily_investment': fixed_amount,
-                    'units_to_buy': fixed_amount / d['price'] if d['price'] > 0 else 0
-                }
-                for d in daily_data[:max_days]
-            ])
-            plan['cumulative_investment'] = plan['daily_investment'].cumsum()
-            plan['cumulative_units'] = plan['units_to_buy'].cumsum()
-            
-        else:  # random
-            # Random allocation (for comparison)
-            plan = pd.DataFrame([
-                {
-                    'date': d['date'],
-                    'price': d['price'],
-                    'price_score': d['price_score'],
-                    'daily_investment': self.daily_average * np.random.uniform(0.7, 1.3),
-                    'units_to_buy': (self.daily_average * np.random.uniform(0.7, 1.3)) / d['price'] if d['price'] > 0 else 0
-                }
-                for d in daily_data[:max_days]
-            ])
-            plan['cumulative_investment'] = plan['daily_investment'].cumsum()
-            plan['cumulative_units'] = plan['units_to_buy'].cumsum()
-        
-        # Calculate results
-        total_invested = plan['daily_investment'].sum()
-        total_units = plan['units_to_buy'].sum()
-        average_price = total_invested / total_units if total_units > 0 else 0
-        
-        # Calculate current value (using last price)
-        current_price = daily_data[-1]['price'] if daily_data else 0
-        current_value = total_units * current_price
-        profit_loss = current_value - total_invested
-        roi = (profit_loss / total_invested * 100) if total_invested > 0 else 0
-        
-        return {
-            'strategy': strategy,
-            'plan': plan,
-            'total_invested': total_invested,
-            'total_units': total_units,
-            'average_price': average_price,
-            'current_price': current_price,
-            'current_value': current_value,
-            'profit_loss': profit_loss,
-            'roi_percent': roi
-        }
-    
-    def get_allocation_summary(self, price_score):
-        """
-        Get human-readable allocation summary
-        
-        Args:
-            price_score: Price score (0-100)
-            
-        Returns:
-            Dictionary with allocation details
-        """
-        daily_amount = self.calculate_daily_allocation(price_score)
-        multiplier = daily_amount / self.daily_average
-        
+            base = remaining_budget / max(remaining_days, 1)
+            daily_amount = self.todays_amount(price_score, remaining_budget, remaining_days)
+
         return {
             'daily_amount': daily_amount,
+            'base_amount': base,
             'multiplier': multiplier,
             'percentage_of_average': multiplier * 100,
-            'rationale': self._get_rationale(price_score)
+            'rationale': self._get_rationale(price_score),
         }
-    
-    def _get_rationale(self, price_score):
-        """Get rationale for allocation based on price score"""
-        if price_score < 20:
-            return "EXCELLENT buying opportunity - prices are extremely low. Investing maximum amount."
-        elif price_score < 35:
-            return "GREAT buying opportunity - prices are significantly below average. Investing more."
-        elif price_score < 50:
-            return "GOOD time to buy - prices are below average. Investing above average amount."
-        elif price_score < 65:
-            return "NEUTRAL prices - investing average amount."
-        elif price_score < 80:
-            return "CAUTIOUS approach - prices above average. Investing less than usual."
-        else:
-            return "EXPENSIVE prices - reducing investment to minimum. Wait for better prices."
 
+    def _get_rationale(self, price_score):
+        """Rationale for the amount, using the same score bands as the recommendation"""
+        if price_score < 30:
+            return "Prices are LOW compared with recent history - investing well above the base amount."
+        elif price_score < 45:
+            return "Prices are below average - investing more than the base amount."
+        elif price_score < 55:
+            return "Prices are close to average - investing close to the base amount."
+        elif price_score < 70:
+            return "Prices are above average - investing less than the base amount."
+        else:
+            return "Prices are HIGH compared with recent history - investing close to the minimum."
 
 if __name__ == "__main__":
-    # Test allocator
-    allocator = SmartAllocator(monthly_budget=3000)
-    
-    print(f"Monthly Budget: ${allocator.monthly_budget}")
-    print(f"Daily Average: ${allocator.daily_average:.2f}")
-    print("\n" + "="*60)
-    
-    # Test different price scenarios
-    test_scenarios = [
-        ("Very Low Price (Score: 10)", 10),
-        ("Low Price (Score: 30)", 30),
-        ("Average Price (Score: 50)", 50),
-        ("High Price (Score: 70)", 70),
-        ("Very High Price (Score: 90)", 90),
-    ]
-    
-    print("\nDaily Allocation Examples:")
-    print("="*60)
-    for scenario_name, score in test_scenarios:
-        summary = allocator.get_allocation_summary(score)
-        print(f"\n{scenario_name}")
-        print(f"  Daily Amount: ${summary['daily_amount']:.2f}")
-        print(f"  Multiplier: {summary['multiplier']:.2f}x")
-        print(f"  % of Average: {summary['percentage_of_average']:.0f}%")
-        print(f"  Rationale: {summary['rationale']}")
+    allocator = SmartAllocator(monthly_budget=config.DEFAULT_MONTHLY_BUDGET)
+
+    print(f"Monthly Budget: ₹{allocator.monthly_budget:,.0f}")
+    print(f"Daily Average: ₹{allocator.daily_average:,.2f}")
+    print("\nMultiplier by price score:")
+    for score in (0, 10, 30, 50, 70, 90, 100):
+        print(f"  Score {score:>3}: {allocator.multiplier(score):.2f}x")

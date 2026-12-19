@@ -1,158 +1,229 @@
 """
-Data fetcher module to get gold and silver prices (converted to INR)
+Data fetcher module to get gold and silver prices (converted to INR per gram)
 """
-import yfinance as yf
-import pandas as pd
+import logging
 from datetime import datetime, timedelta
+
+import pandas as pd
+import yfinance as yf
+
 import config
+
+logger = logging.getLogger(__name__)
+
+FX_SYMBOL = "INR=X"  # USD/INR currency pair on Yahoo Finance
+PRICE_COLUMNS = ['Open', 'High', 'Low', 'Close']
+FX_SANITY_RANGE = (40, 200)  # Rates outside this range are treated as bad data
+
+
+def to_daily_index(df):
+    """
+    Give a price frame a plain date index (no time of day, no time zone).
+
+    COMEX futures and the USD/INR pair are stamped in different time zones,
+    so they only line up once both are reduced to calendar dates.
+    """
+    if df.empty:
+        return df.copy()
+    out = df.copy()
+    out.index = pd.DatetimeIndex(pd.to_datetime(out.index.date))
+    out.index.name = 'Date'
+    return out[~out.index.duplicated(keep='last')].sort_index()
+
+
+def align_rates(price_index, fx_rates, fallback_rate):
+    """
+    Return one USD/INR rate per price date.
+
+    Each day uses that day's rate, or the most recent earlier rate when the
+    currency market had no quote that day. Days before the first quote use
+    the first quote. If there are no quotes at all, every day uses
+    ``fallback_rate``.
+    """
+    if fx_rates is None or fx_rates.empty:
+        return pd.Series(float(fallback_rate), index=price_index)
+    combined = fx_rates.reindex(fx_rates.index.union(price_index)).sort_index()
+    return combined.ffill().bfill().reindex(price_index)
+
+
+def convert_usd_oz_to_inr_gram(df, fx_rates, fallback_rate):
+    """
+    Convert USD per troy ounce prices to INR per gram, day by day.
+
+    Args:
+        df: Price frame with a date index and Open/High/Low/Close columns in USD/oz
+        fx_rates: Series of USD/INR rates indexed by date (may be empty)
+        fallback_rate: Rate used when ``fx_rates`` is empty
+
+    Returns:
+        New frame in INR/gram, with the rate used each day in a ``USDINR`` column
+    """
+    out = df.copy()
+    rates = align_rates(out.index, fx_rates, fallback_rate)
+    for col in PRICE_COLUMNS:
+        if col in out.columns:
+            out[col] = out[col] * rates / config.TROY_OUNCE_TO_GRAMS
+    out['USDINR'] = rates
+    return out
 
 
 class CommodityDataFetcher:
     """Fetches and processes commodity price data with INR conversion"""
-    
+
     def __init__(self):
         self.gold_symbol = config.GOLD_SYMBOL
         self.silver_symbol = config.SILVER_SYMBOL
         self.needs_conversion = config.NEEDS_INR_CONVERSION
         self.use_indian_exchange = config.USE_INDIAN_EXCHANGE
-        # Fetch live USD to INR rate
-        self.usd_to_inr = self.get_live_usd_to_inr()
-        print(f"💱 Using live USD/INR rate: {self.usd_to_inr:.2f}")
-    
+        self._usd_to_inr = None
+
+    @property
+    def usd_to_inr(self):
+        """Latest USD/INR rate, fetched on first use."""
+        if self._usd_to_inr is None:
+            self._usd_to_inr = self.get_live_usd_to_inr()
+        return self._usd_to_inr
+
     def get_live_usd_to_inr(self):
         """
         Fetch current USD to INR exchange rate from Yahoo Finance
         Falls back to config value if fetch fails
         """
+        rates = self.fetch_fx_history(days=7)
+        if not rates.empty:
+            return float(rates.iloc[-1])
+        logger.warning("Could not fetch live USD/INR rate, using fallback %s", config.APPROX_USD_TO_INR)
+        return float(config.APPROX_USD_TO_INR)
+
+    def fetch_fx_history(self, days=None, start=None, end=None):
+        """
+        Fetch daily USD/INR closing rates.
+
+        Returns:
+            Series indexed by date; empty if the fetch failed
+        """
+        if end is None:
+            end = datetime.now()
+        if start is None:
+            start = end - timedelta(days=days or config.DEFAULT_HISTORY_DAYS)
         try:
-            # Fetch INR=X (USD/INR currency pair)
-            currency_ticker = yf.Ticker("INR=X")
-            currency_data = currency_ticker.history(period="1d")
-            
-            if not currency_data.empty:
-                live_rate = currency_data['Close'].iloc[-1]
-                if live_rate > 50 and live_rate < 150:  # Sanity check
-                    return live_rate
-            
-            # Fallback to config value
-            print(f"⚠️ Could not fetch live rate, using fallback: {config.APPROX_USD_TO_INR}")
-            return config.APPROX_USD_TO_INR
-            
+            fx = yf.Ticker(FX_SYMBOL).history(start=start, end=end)
         except Exception as e:
-            print(f"⚠️ Error fetching USD/INR rate: {e}. Using fallback: {config.APPROX_USD_TO_INR}")
-            return config.APPROX_USD_TO_INR
-        
+            logger.warning("Error fetching USD/INR history: %s", e)
+            return pd.Series(dtype=float)
+        if fx.empty or 'Close' not in fx:
+            return pd.Series(dtype=float)
+        rates = to_daily_index(fx)['Close']
+        low, high = FX_SANITY_RANGE
+        return rates[(rates > low) & (rates < high)]
+
     def fetch_historical_data(self, symbol, days=None, convert_to_inr=None):
         """
         Fetch historical price data for a commodity
-        
+
         Args:
             symbol: Ticker symbol (e.g., 'GOLDBEES.NS' for Indian ETF or 'GC=F' for COMEX)
-            days: Number of days of historical data
-            convert_to_inr: If True, converts USD prices to INR (auto-detected if None)
-            
+            days: Number of calendar days of historical data
+            convert_to_inr: If True, converts USD/oz prices to INR/gram (auto-detected if None)
+
         Returns:
-            DataFrame with price data (in INR)
+            DataFrame with a date index and prices in INR (empty on failure)
         """
         if days is None:
             days = config.DEFAULT_HISTORY_DAYS
-        
-        # Auto-detect if conversion needed
         if convert_to_inr is None:
             convert_to_inr = self.needs_conversion
-            
+
         end_date = datetime.now()
         start_date = end_date - timedelta(days=days)
-        
+
         try:
-            ticker = yf.Ticker(symbol)
-            df = ticker.history(start=start_date, end=end_date)
-            
+            df = yf.Ticker(symbol).history(start=start_date, end=end_date)
+
+            if df.empty and ('.NS' in symbol or '.BO' in symbol):
+                # Indian symbol failed, fall back to the international future
+                alt_symbol = config.GOLD_SYMBOL_INTL if 'GOLD' in symbol.upper() else config.SILVER_SYMBOL_INTL
+                logger.warning("No data for %s, trying %s", symbol, alt_symbol)
+                df = yf.Ticker(alt_symbol).history(start=start_date, end=end_date)
+                convert_to_inr = True
+
             if df.empty:
-                print(f"No data for {symbol}, trying alternative...")
-                # Try alternative symbols
-                if '.NS' in symbol or '.BO' in symbol:
-                    # Indian symbol failed, try international
-                    alt_symbol = config.GOLD_SYMBOL_INTL if 'GOLD' in symbol.upper() else config.SILVER_SYMBOL_INTL
-                    print(f"Trying international symbol: {alt_symbol}")
-                    ticker = yf.Ticker(alt_symbol)
-                    df = ticker.history(start=start_date, end=end_date)
-                    convert_to_inr = True  # Need conversion for international
+                # No silent fallback to GLD/SLV: their prices are per share,
+                # not per ounce, so converting them would give wrong rupee prices.
+                logger.warning("No data for %s", symbol)
+                return pd.DataFrame()
+
+            df = to_daily_index(df)
+
+            if convert_to_inr:
+                fx_rates = self.fetch_fx_history(start=start_date - timedelta(days=10), end=end_date)
+                if fx_rates.empty:
+                    logger.warning("USD/INR history unavailable; converting at %s for every day", config.APPROX_USD_TO_INR)
                 else:
-                    # International symbol failed, try ETF
-                    alt_symbol = config.GOLD_ETF if 'GC' in symbol else config.SILVER_ETF
-                    ticker = yf.Ticker(alt_symbol)
-                    df = ticker.history(start=start_date, end=end_date)
-            
-            # Convert USD to INR if needed
-            if convert_to_inr and not df.empty:
-                price_columns = ['Open', 'High', 'Low', 'Close']
-                for col in price_columns:
-                    if col in df.columns:
-                        # Convert USD/oz to INR/gram
-                        # 1. USD to INR
-                        # 2. Troy ounce to grams (divide by 31.1035)
-                        df[col] = (df[col] * self.usd_to_inr) / config.TROY_OUNCE_TO_GRAMS
-                print(f"✓ Converted COMEX prices to INR per gram (1 USD = ₹{self.usd_to_inr}, 1 oz = 31.1g)")
-            elif not df.empty and not convert_to_inr:
-                print(f"✓ Using Indian market prices (already in INR)")
-            
-            # Apply GOLDBEES scaling: 1 unit = 0.01 grams
-            # Multiply prices by 100 to show per-gram prices
-            if not df.empty and config.USE_INDIAN_EXCHANGE and symbol == config.GOLD_INDIA_ETF:
-                print(f"✓ Applying GOLDBEES scaling: Converting to per-gram prices (1 unit = 0.01g)")
-                price_columns = ['Open', 'High', 'Low', 'Close']
-                for col in price_columns:
+                    self._usd_to_inr = float(fx_rates.iloc[-1])
+                df = convert_usd_oz_to_inr_gram(df, fx_rates, config.APPROX_USD_TO_INR)
+
+            # GOLDBEES: 1 unit = 0.01 grams, so multiply by 100 for per-gram prices
+            if config.USE_INDIAN_EXCHANGE and symbol == config.GOLD_INDIA_ETF:
+                for col in PRICE_COLUMNS:
                     if col in df.columns:
                         df[col] = df[col] * 100
-                
+
             return df
         except Exception as e:
-            print(f"Error fetching data for {symbol}: {e}")
+            logger.error("Error fetching data for %s: %s", symbol, e)
             return pd.DataFrame()
-    
+
     def get_gold_data(self, days=None):
         """Fetch gold price data (in INR)"""
         return self.fetch_historical_data(self.gold_symbol, days)
-    
+
     def get_silver_data(self, days=None):
         """Fetch silver price data (in INR)"""
         return self.fetch_historical_data(self.silver_symbol, days)
-    
+
+    def get_commodity_data(self, commodity, days=None):
+        """Fetch 'gold' or 'silver' price data (in INR)"""
+        if commodity == 'gold':
+            return self.get_gold_data(days)
+        if commodity == 'silver':
+            return self.get_silver_data(days)
+        raise ValueError(f"Unknown commodity: {commodity}")
+
     def get_latest_price(self, symbol):
         """Get the most recent price for a commodity"""
-        df = self.fetch_historical_data(symbol, days=5)
+        df = self.fetch_historical_data(symbol, days=7)
         if not df.empty:
             return df['Close'].iloc[-1]
         return None
-    
+
     def get_gold_price(self):
         """Get current gold price"""
         return self.get_latest_price(self.gold_symbol)
-    
+
     def get_silver_price(self):
         """Get current silver price"""
         return self.get_latest_price(self.silver_symbol)
-    
+
     def get_price_statistics(self, df, window=None):
         """
         Calculate price statistics for a given period
-        
+
         Args:
             df: DataFrame with price data
             window: Rolling window for calculations
-            
+
         Returns:
             Dictionary with statistics
         """
         if window is None:
             window = config.PRICE_PERCENTILE_WINDOW
-            
+
         if df.empty:
             return {}
-        
+
         recent_prices = df['Close'].tail(window)
-        
+
         stats = {
             'current_price': df['Close'].iloc[-1],
             'mean': recent_prices.mean(),
@@ -164,35 +235,29 @@ class CommodityDataFetcher:
             'percentile_50': recent_prices.quantile(0.50),
             'percentile_75': recent_prices.quantile(0.75),
         }
-        
+
         # Calculate current price position (0-100 scale)
         price_range = stats['max'] - stats['min']
         if price_range > 0:
             stats['price_position'] = ((stats['current_price'] - stats['min']) / price_range) * 100
         else:
             stats['price_position'] = 50
-            
+
         return stats
 
 
 if __name__ == "__main__":
-    # Test the fetcher
+    logging.basicConfig(level=logging.INFO)
     fetcher = CommodityDataFetcher()
-    
+
     print("Fetching Gold data...")
     gold_df = fetcher.get_gold_data(days=90)
     print(f"Gold records: {len(gold_df)}")
-    print(f"Latest Gold price: ${fetcher.get_gold_price():.2f}")
-    
+    if not gold_df.empty:
+        print(f"Latest Gold price: ₹{gold_df['Close'].iloc[-1]:.2f}/g at USD/INR {gold_df['USDINR'].iloc[-1]:.2f}")
+
     print("\nFetching Silver data...")
     silver_df = fetcher.get_silver_data(days=90)
     print(f"Silver records: {len(silver_df)}")
-    print(f"Latest Silver price: ${fetcher.get_silver_price():.2f}")
-    
-    print("\nGold Statistics:")
-    stats = fetcher.get_price_statistics(gold_df)
-    for key, value in stats.items():
-        if isinstance(value, float):
-            print(f"  {key}: ${value:.2f}")
-        else:
-            print(f"  {key}: {value}")
+    if not silver_df.empty:
+        print(f"Latest Silver price: ₹{silver_df['Close'].iloc[-1]:.2f}/g")

@@ -168,6 +168,24 @@ class InvestmentTracker:
             'silver': silver_stats
         }
     
+    def spent_in_month(self, when=None, commodity=None):
+        """
+        Total amount recorded in the calendar month containing ``when``.
+
+        Args:
+            when: Any date in the month (default: today)
+            commodity: Only count this commodity (default: all)
+        """
+        if self.history.empty:
+            return 0.0
+        month = pd.Timestamp(when or datetime.now()).to_period('M')
+        df = self.history
+        dates = pd.to_datetime(df['date'], errors='coerce')
+        mask = dates.dt.to_period('M') == month
+        if commodity:
+            mask &= df['commodity'] == commodity
+        return float(pd.to_numeric(df.loc[mask, 'amount_invested'], errors='coerce').sum())
+
     def get_investment_timeline(self, commodity=None):
         """
         Get investment timeline

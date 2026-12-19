@@ -74,8 +74,19 @@ LOOKBACK_PERIOD = 30  # Days to analyze for price trends
 # Investment settings
 DEFAULT_MONTHLY_BUDGET = 10000  # Default monthly budget in INR (₹10,000)
 TRADING_DAYS_PER_MONTH = 22  # Average trading days in a month
-MIN_DAILY_INVESTMENT_RATIO = 0.2  # Minimum investment as ratio of average (very aggressive)
-MAX_DAILY_INVESTMENT_RATIO = 3.0  # Maximum investment as ratio of average (very aggressive)
+MIN_DAILY_INVESTMENT_RATIO = 0.2  # Minimum investment as ratio of the day's base amount
+MAX_DAILY_INVESTMENT_RATIO = 3.0  # Maximum investment as ratio of the day's base amount
+ALLOCATION_CURVE_POWER = 2.0  # Higher = more of the range reserved for very low scores
+
+# Cash reserve option (tested in the backtest): unspent budget rolls into next
+# month instead of being invested on the month's last trading day. Anything
+# above this many months of budget is invested at month end.
+CARRY_OVER_MAX_MONTHS = 1.0
+
+# Backtest settings
+BACKTEST_DEFAULT_YEARS = 5
+BACKTEST_MAX_YEARS = 15
+BACKTEST_RANDOM_RUNS = 200  # Random-timing runs used to judge whether the edge beats luck
 
 # Currency settings
 CURRENCY_SYMBOL = '₹'  # Indian Rupee
@@ -89,6 +100,22 @@ TROY_OUNCE_TO_GRAMS = 31.1035  # 1 troy ounce = 31.1035 grams (for COMEX convers
 PRICE_PERCENTILE_WINDOW = 90  # Days to calculate price percentiles
 MA_SHORT = 10  # Short-term moving average
 MA_LONG = 30  # Long-term moving average
+MIN_SCORE_HISTORY = 20  # Fewest closing prices needed before the price score means anything
+
+# Weights of the parts of the price score (must add up to 1)
+SCORE_WEIGHTS = {
+    'percentile': 0.40,  # Where today's price sits among recent prices
+    'moving_average': 0.30,  # Above or below the short and long moving averages
+    'rsi': 0.20,  # Momentum (RSI)
+    'bollinger': 0.10,  # Position inside the Bollinger Bands
+}
+
+# Analysis window used when the app starts
+DEFAULT_ANALYSIS_DAYS = 60
+
+# Price history kept for analysis (needs to cover the longest analysis window
+# plus indicator warm-up)
+ANALYSIS_HISTORY_DAYS = 730
 
 # File paths
 DATA_DIR = "data"

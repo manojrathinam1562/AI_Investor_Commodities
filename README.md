@@ -1,14 +1,14 @@
 # 💰 AI Commodity Investment Tool (India)
 
-Smart daily investment allocation for Gold & Silver with AI-powered price predictions.
+Smart daily investment allocation for Gold & Silver: invest more of your monthly budget on days the price looks cheap, less on days it looks expensive, and check on years of past prices whether that actually beats a plain SIP.
 
 ## 🌟 Features
 
-- **Real-time pricing**: Live COMEX gold/silver prices with dynamic USD/INR conversion
-- **AI predictions**: Machine learning forecasts for next 22 trading days
-- **Smart allocation**: Invest more when prices are low, less when high
+- **Real-time pricing**: Live COMEX gold/silver prices converted to ₹ per gram, each day at that day's USD/INR rate
+- **Today's amount**: How much to invest today, based on the price score and the budget left this month
+- **Rest-of-month plan**: Projected amounts for the remaining trading days, with a forecast that is checked against "the price stays the same"
+- **Backtest**: Replays up to 15 years, month by month, comparing Smart investing with a Fixed SIP (same amount every day)
 - **Portfolio tracking**: Track all investments with ROI calculations
-- **Strategy comparison**: Compare smart allocation vs traditional DCA
 - **Mobile ready**: Works on phones, tablets, desktops - add to home screen!
 
 ## 🚀 Quick Start
@@ -19,6 +19,13 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
+### Run the tests
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+The tests use generated prices, so they need no internet connection.
+
 ### Deploy to Cloud
 See [DEPLOY.md](DEPLOY.md) for full deployment instructions to Streamlit Cloud.
 
@@ -27,52 +34,67 @@ See [DEPLOY.md](DEPLOY.md) for full deployment instructions to Streamlit Cloud.
 This tool is optimized for mobile devices:
 - Responsive design adapts to any screen size
 - Touch-friendly 48px buttons
-- Works offline after first load
 - Add to home screen for app-like experience
 
 ## 💡 How It Works
 
-1. **Select Budget**: Set your monthly investment amount (₹)
-2. **Choose Commodity**: Gold or Silver
-3. **View Analysis**: Current prices, AI predictions, smart recommendations
-4. **Track Portfolio**: Record investments and monitor ROI
+1. **Price score (0-100)**: 0 means the price is cheap compared with recent history, 100 means expensive. It combines:
+   - where today's price sits among the last *N* trading days (40%), where *N* is the Analysis Period
+   - price vs the 10- and 30-day moving averages (30%)
+   - RSI momentum (20%)
+   - position in the Bollinger Bands (10%)
+2. **Base amount** = budget left this month ÷ trading days left this month.
+3. **Today's amount** = base amount × a multiplier from **3.0×** (score 0) down to **0.2×** (score 100).
+4. Spending more today lowers the base for the rest of the month and spending less raises it, so the **monthly budget is always used up** without knowing future prices. Whatever is left goes in on the last trading day.
+
+"Budget left this month" comes from the investments you record in the Portfolio Tracker.
+
+## 🔬 Backtest
+
+The Backtest page compares three ways of investing the same monthly budget over past prices:
+
+| Strategy | What it does |
+|---|---|
+| Fixed SIP | Same amount every trading day |
+| Smart | The daily rule above |
+| Smart + cash reserve | Same rule, but money left at month end carries into next month (up to one month of budget) |
+
+Each day's decision uses only the previous day's closing price score, so no future information leaks in. The page reports the difference in average cost per gram, how often Smart won month by month, and a 95% range for the average monthly difference: if that range includes zero, the difference could be luck.
+
+Since both strategies invest the same amount each month, the only difference is *when* in the month the money goes in. Expect small differences (fractions of a percent), not large ones.
 
 ## 📊 Data Sources
 
 - **Gold/Silver Prices**: COMEX (GC=F, SI=F) via Yahoo Finance
-- **Currency Rate**: Live USD/INR from Yahoo Finance (INR=X)
-- **Conversions**: Accurate troy ounce to gram calculations (31.1035)
+- **Currency Rate**: Daily USD/INR history from Yahoo Finance (INR=X); falls back to `APPROX_USD_TO_INR` if unavailable
+- **Conversions**: Troy ounce to gram (31.1035)
+- Import duty, GST and dealer premiums are **not** included yet, so Indian retail prices are higher than shown
 
 ## ⚙️ Configuration
 
 Edit `config.py` to customize:
-- `DEFAULT_MONTHLY_BUDGET`: Default monthly budget (₹250,000)
-- `ANALYSIS_PERIOD`: Historical analysis days (default: 60)
-- Currency and symbol settings
-
-## 🎯 Investment Strategy
-
-**Smart Allocation Algorithm:**
-- When prices are LOW → Invest MORE (up to 2x daily average)
-- When prices are HIGH → Invest LESS (down to 0.5x daily average)
-- Result: Better cost averaging than traditional fixed SIP
+- `DEFAULT_MONTHLY_BUDGET`: Default monthly budget (₹10,000)
+- `DEFAULT_ANALYSIS_DAYS`: Default analysis period (60 trading days)
+- `MIN_DAILY_INVESTMENT_RATIO` / `MAX_DAILY_INVESTMENT_RATIO`: Multiplier range (0.2× to 3.0×)
+- `SCORE_WEIGHTS`: Weights of the parts of the price score
+- `CARRY_OVER_MAX_MONTHS`: Cash reserve cap for the backtest's reserve strategy
 
 ## 📝 Project Structure
 
 ```
-AI_Investment/
-├── app.py                    # Main Streamlit app
+AI_Investor_Commodities/
+├── app.py                    # Streamlit app (4 pages)
 ├── config.py                 # Configuration settings
-├── data_fetcher.py           # Live price data with USD/INR conversion
-├── ai_analysis.py            # ML predictions (ensemble forecasting)
-├── smart_allocator.py        # Investment allocation logic
+├── data_fetcher.py           # Price data with daily USD/INR conversion
+├── ai_analysis.py            # Price score, forecast and forecast check
+├── smart_allocator.py        # Daily investment rule
+├── backtest.py               # Month-by-month replay of the strategies
 ├── investment_tracker.py     # Portfolio tracking
-├── .streamlit/
-│   └── config.toml          # Streamlit theme & server config
+├── tests/                    # pytest suite (generated prices, no network)
 ├── requirements.txt          # Python dependencies
+├── requirements-dev.txt      # + test dependencies
 ├── README.md                 # This file
-└── DEPLOY.md                # Deployment instructions
-
+└── DEPLOY.md                 # Deployment instructions
 ```
 
 ## ⚠️ Disclaimer
